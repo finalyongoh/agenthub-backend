@@ -172,6 +172,9 @@ class SchemaMigrationIntegrationTest {
   @Test
   void reconcilesOnlyKnownLegacyContractAndRetainsEveryRepositoryValue() throws Exception {
     initializeLegacyRepositories();
+    // Cover the real combination: Python-first repository columns and the original CHECK AST.
+    jdbc.execute(
+        "alter table users drop constraint users_status_check; alter table users add constraint users_status_check CHECK (status IN ('ACTIVE','RESTRICTED','DELETED'))");
     String before = repositoryRow();
     assertThat(
             jdbc.queryForObject(
@@ -318,6 +321,58 @@ class SchemaMigrationIntegrationTest {
     assertThat(
             jdbc.queryForObject("select to_regclass('public.flyway_schema_history')", String.class))
         .isNull();
+  }
+
+  @Test
+  void adoptsOriginalEnumCheckCatalogFormWithoutChangingItsAllowedValues() throws Exception {
+    initializeExistingSchema();
+    jdbc.execute(
+        "alter table users drop constraint users_status_check; alter table users add constraint users_status_check CHECK (status IN ('ACTIVE','RESTRICTED','DELETED'))");
+    String original =
+        jdbc.queryForObject(
+            "select pg_get_constraintdef(oid,true) from pg_constraint where conname='users_status_check'",
+            String.class);
+    assertThat(original).contains("]::text[]");
+    SchemaAdopter.adopt(datasource);
+    assertThat(
+            jdbc.queryForObject(
+                "select pg_get_constraintdef(oid,true) from pg_constraint where conname='users_status_check'",
+                String.class))
+        .isEqualTo(original);
+    assertThat(jdbc.queryForObject("select status from users", String.class)).isEqualTo("ACTIVE");
+    assertThatThrownBy(() -> jdbc.execute("update users set status='UNEXPECTED'"))
+        .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+    assertThat(
+            jdbc.queryForObject(
+                "select count(*) from flyway_schema_history where type='BASELINE'", Integer.class))
+        .isEqualTo(1);
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "CHECK (status IN ('ACTIVE','DELETED'))",
+        "CHECK (status IN ('ACTIVE','RESTRICTED','DELETED','UNEXPECTED'))",
+        "CHECK (status NOT IN ('ACTIVE','RESTRICTED','DELETED'))",
+        "CHECK (status IN ('ACTIVE','RESTRICTED','DELETED') OR true)"
+      })
+  void refusesChangedEnumCheckSemantics(String check) throws Exception {
+    initializeExistingSchema();
+    jdbc.execute("delete from users");
+    jdbc.execute(
+        "alter table users drop constraint users_status_check; alter table users add constraint users_status_check "
+            + check);
+    assertThatThrownBy(() -> SchemaAdopter.adopt(datasource))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("users");
+    assertThat(
+            jdbc.queryForObject("select to_regclass('public.flyway_schema_history')", String.class))
+        .isNull();
+    assertThat(
+            jdbc.queryForObject(
+                "select count(*) from pg_namespace where nspname like 'agenthub_expected_%'",
+                Integer.class))
+        .isZero();
   }
 
   @Test

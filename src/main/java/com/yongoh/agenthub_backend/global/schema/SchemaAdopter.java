@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.regex.Pattern;
@@ -140,14 +141,15 @@ public final class SchemaAdopter {
         ScriptUtils.executeSqlScript(
             connection, new ByteArrayResource(expectedDdl.getBytes(StandardCharsets.UTF_8)));
         Map<String, List<String>> expected = describe(connection, shadow);
-        Map<String, List<String>> actual = describe(connection, "public");
+        Map<String, List<String>> actual = describeActual(connection, shadow, expected.keySet());
         List<String> mismatches = mismatches(expected, actual);
         if (!mismatches.isEmpty()) {
           if (!reconcileLegacy || !isKnownLegacy(expected, actual, mismatches)) {
             throw mismatch(mismatches);
           }
-          reconcileRepositories(connection, expected);
-          List<String> remaining = mismatches(expected, describe(connection, "public"));
+          reconcileRepositories(connection, expected, shadow);
+          List<String> remaining =
+              mismatches(expected, describeActual(connection, shadow, expected.keySet()));
           if (!remaining.isEmpty()) {
             throw mismatch(remaining);
           }
@@ -200,11 +202,12 @@ public final class SchemaAdopter {
   }
 
   private static void reconcileRepositories(
-      Connection connection, Map<String, List<String>> expected) throws SQLException {
+      Connection connection, Map<String, List<String>> expected, String shadow)
+      throws SQLException {
     try (var statement = connection.createStatement()) {
       statement.execute("LOCK TABLE public.repositories IN ACCESS EXCLUSIVE MODE");
     }
-    Map<String, List<String>> lockedActual = describe(connection, "public");
+    Map<String, List<String>> lockedActual = describeActual(connection, shadow, expected.keySet());
     List<String> differences = mismatches(expected, lockedActual);
     if (!isKnownLegacy(expected, lockedActual, differences)) throw mismatch(differences);
     List<String> nullableColumns = new ArrayList<>();
@@ -236,6 +239,74 @@ public final class SchemaAdopter {
     }
   }
 
+  private record CheckDefinition(String table, String display, String sql) {}
+
+  private static Map<String, List<String>> describeActual(
+      Connection connection, String shadow, Set<String> ownedTables) throws SQLException {
+    Map<String, List<String>> actual = describe(connection, "public");
+    List<CheckDefinition> checks = new ArrayList<>();
+    try (var statement = connection.createStatement();
+        var result =
+            statement.executeQuery(
+                """
+                SELECT c.relname, pg_get_constraintdef(k.oid, true), pg_get_constraintdef(k.oid, false)
+                FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid
+                WHERE c.relnamespace='public'::regnamespace AND k.contype='c'
+                """)) {
+      while (result.next()) {
+        if (ownedTables.contains(result.getString(1))) {
+          checks.add(
+              new CheckDefinition(result.getString(1), result.getString(2), result.getString(3)));
+        }
+      }
+    }
+    for (CheckDefinition check : checks) {
+      String table = shadow + "." + quoteIdentifier(check.table());
+      String probe = "agenthub_check_probe";
+      // Reparse catalog SQL only on the empty shadow table. PostgreSQL canonicalizes its
+      // equivalent array-wide and element-wise varchar/text casts without discarding any rule.
+      try (var statement = connection.createStatement()) {
+        statement.execute("ALTER TABLE " + table + " ADD CONSTRAINT " + probe + " " + check.sql());
+      }
+      try {
+        try (var statement =
+            connection.prepareStatement(
+                """
+                SELECT pg_get_constraintdef(oid, true) FROM pg_constraint
+                WHERE conrelid=?::regclass AND conname=?
+                """)) {
+          statement.setString(1, table);
+          statement.setString(2, probe);
+          try (var result = statement.executeQuery()) {
+            if (!result.next()) throw new SQLException("Shadow CHECK constraint was not created");
+            List<String> contracts = actual.get(check.table());
+            contracts.remove(normalizeContract("constraint:" + check.display(), "public"));
+            contracts.add(normalizeContract("constraint:" + result.getString(1), shadow));
+          }
+        }
+      } finally {
+        try (var statement = connection.createStatement()) {
+          statement.execute("ALTER TABLE " + table + " DROP CONSTRAINT " + probe);
+        }
+      }
+    }
+    actual.values().forEach(list -> list.sort(String::compareTo));
+    return actual;
+  }
+
+  private static String quoteIdentifier(String identifier) {
+    return "\"" + identifier.replace("\"", "\"\"") + "\"";
+  }
+
+  private static String normalizeContract(String contract, String schema) {
+    return contract
+        .replace(schema + ".", "")
+        .replace("public.", "")
+        // Both forms retain all six fractional timestamp digits in PostgreSQL.
+        .replace(":timestamp with time zone:", ":timestamp(6) with time zone:")
+        .replaceAll("CREATE (UNIQUE )?INDEX \\S+ ON ", "CREATE $1INDEX ON ");
+  }
+
   private static Map<String, List<String>> describe(Connection connection, String schema)
       throws SQLException {
     Map<String, List<String>> tables = new TreeMap<>();
@@ -264,15 +335,7 @@ public final class SchemaAdopter {
       statement.setString(3, schema);
       try (var results = statement.executeQuery()) {
         while (results.next()) {
-          String contract =
-              results
-                  .getString(2)
-                  .replace(schema + ".", "")
-                  .replace("public.", "")
-                  // PostgreSQL stores both implicit timestamp precision and explicit (6) at
-                  // microsecond resolution.
-                  .replace(":timestamp with time zone:", ":timestamp(6) with time zone:")
-                  .replaceAll("CREATE (UNIQUE )?INDEX \\S+ ON ", "CREATE $1INDEX ON ");
+          String contract = normalizeContract(results.getString(2), schema);
           tables.computeIfAbsent(results.getString(1), ignored -> new ArrayList<>()).add(contract);
         }
       }
