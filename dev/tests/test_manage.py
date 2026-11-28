@@ -444,11 +444,31 @@ class DevelopmentKitTests(unittest.TestCase):
     def test_occupied_application_port_is_rejected(self):
         import socket
 
-        with socket.socket() as occupied:
-            occupied.bind(("127.0.0.1", 0))
-            occupied.listen()
-            with self.assertRaisesRegex(self.module.DevError, "occupied"):
-                self.kit.ensure_ports([occupied.getsockname()[1]])
+        for reuse_address in (False, True):
+            with self.subTest(reuse_address=reuse_address), socket.socket() as occupied:
+                occupied.setsockopt(
+                    socket.SOL_SOCKET, socket.SO_REUSEADDR, reuse_address
+                )
+                occupied.bind(("127.0.0.1", 0))
+                occupied.listen()
+                with self.assertRaisesRegex(self.module.DevError, "occupied"):
+                    self.kit.ensure_ports([occupied.getsockname()[1]])
+
+    def test_closed_http_listener_does_not_block_immediate_restart(self):
+        import socket
+
+        # Uvicorn/Tomcat use address reuse. Actively close an accepted connection
+        # first to leave the server port in TIME_WAIT after the listener exits.
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            address = listener.getsockname()
+            with socket.create_connection(address, timeout=2) as client:
+                accepted, _ = listener.accept()
+                accepted.close()
+                self.assertEqual(client.recv(1), b"")
+        self.kit.ensure_ports([address[1]])
 
     def test_debug_stops_managed_api_and_worker_before_releasing_ports(self):
         events = []

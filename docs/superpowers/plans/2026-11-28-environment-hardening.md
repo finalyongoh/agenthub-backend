@@ -64,8 +64,8 @@
 - [x] Write lifecycle/install behavior tests for missing dependencies, spaces, ports, stale JAR rebuild and failure propagation.
 - [x] Implement tracked setup and checks, consistent runtime selection, safe environment generation and secret preservation.
 - [x] Share editor settings, debug configs, explicit managed/IDE modes, loopback-only Compose and one coherent execution guide.
-- [ ] Correct outdated paths, reference-document pinning and all conflicting setup instructions.
-- [ ] Verify a clean installation in a separate directory, then update the authorized local environment and verify health.
+- [x] Correct outdated paths, reference-document pinning and all conflicting setup instructions.
+- [x] Verify a clean installation in a separate directory, then update the authorized local environment and verify health.
 
 ### Task 5: Integrated verification and review
 
@@ -76,9 +76,9 @@
 ## Verification evidence
 
 - Python: 311 offline unit tests, 11 disposable PostgreSQL integration tests, lint/format and type checking with zero errors.
-- Backend: 37 unit tests, 22 disposable PostgreSQL integration tests, explicit schema export and executable JAR/image build; 129 resolved Maven packages with no known OSV matches.
+- Backend: 37 unit tests, 27 disposable PostgreSQL integration tests, explicit schema export and executable JAR/image build; 129 resolved Maven packages with no known OSV matches.
 - Frontend: 13 unit and 3 intercepted-API browser tests, lint/format/build and zero npm audit findings. Docs: 98 tests and locked dependency audit.
-- Development/delivery: 46 kit tests, 15 release tests, 3 literal OAuth launcher tests and all seven workflows checked by actionlint 1.7.12.
+- Development/delivery: 47 kit tests, 15 release tests, 3 literal OAuth launcher tests and all seven workflows checked by actionlint 1.7.12.
 - Real install and reinstall succeed in a separate checkout whose path contains spaces; private bytes/modes and the pinned reference revision remain intact. Occupied-port startup refuses before provisioning or starting services.
 - Real all-container startup uses only disposable volumes/networks with no published ports: PostgreSQL, Redis, backend, API, worker and frontend all become healthy. V1 and V2 migrations succeed; URI-delimiter passwords connect through separate PGPASSWORD; worker health succeeds after an actual queue poll.
 - Hosted CI, merge and current-checkout application are subsequent operational checks. Production is deliberately disabled; no remote host or DNS has been changed.
@@ -86,3 +86,7 @@
 ## Existing-database catalog follow-up
 
 The first current-checkout adoption correctly refused thirteen CHECK definitions whose stored varchar/text array-cast representation differed from a dump-restored copy. A disposable clone reproducing both the original catalog definitions and the fourteen legacy repository columns fails with the original validator and passes explicit reconciliation with canonical comparison. Actual CHECK definitions remain unchanged; changed allowed-value sets and operators are rejected. Current-checkout activation follows this fix through a separately checked PR.
+
+## Current-checkout activation
+
+Explicit schema adoption and V2 migration succeeded on the authorized developer database. All original 25 table row counts, 13 CHECK definitions and private-file bytes/modes are preserved. Backend/API/frontend health returns HTTP200, and the worker is initialized and polling. Actual IDE handoff and immediate managed restart exposed a TIME_WAIT false-positive in the port preflight; a real closed-listener regression reproduces it. Matching HTTP-server address reuse fixes it while tests still reject active listeners, including listeners with address reuse enabled. The fixed CLI completes real handoff and immediate restart with exit0. Development volumes remain intact.
