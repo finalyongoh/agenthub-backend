@@ -67,6 +67,49 @@ def write_new_private(path, content):
         output.write(content)
 
 
+def read_properties(path):
+    """Decode Java property separators/continuations for connection override checks."""
+    if not path.exists():
+        return {}
+    logical, pending = [], ""
+    for line in path.read_text().splitlines():
+        line = pending + line.lstrip() if pending else line.lstrip()
+        trailing = len(line) - len(line.rstrip("\\"))
+        if trailing % 2:
+            pending = line[:-1]
+            continue
+        logical.append(line)
+        pending = ""
+    if pending:
+        raise DevError(
+            "Unterminated backend property continuation; no configuration changed"
+        )
+
+    def decode(value):
+        return re.sub(
+            r"\\(u[0-9a-fA-F]{4}|.)",
+            lambda match: (
+                chr(int(match[1][1:], 16))
+                if match[1].startswith("u") and len(match[1]) == 5
+                else {"t": "\t", "r": "\r", "n": "\n", "f": "\f"}.get(
+                    match[1], match[1]
+                )
+            ),
+            value,
+        )
+
+    result = {}
+    for line in logical:
+        if not line or line.startswith(("#", "!")):
+            continue
+        match = re.search(r"(?<!\\)[=: \t]", line)
+        if match:
+            result[decode(line[: match.start()])] = decode(
+                line[match.end() :].lstrip(" \t=:")
+            )
+    return result
+
+
 def unit_quote(value):
     # systemd specifier expansion and its command-line escaping are not shell rules.
     value = str(value).replace("%", "%%").replace("\\", "\\\\").replace('"', '\\"')
@@ -108,7 +151,14 @@ class Kit:
         return command
 
     def execute(
-        self, command, *, cwd=None, env=None, capture=False, allow_failure=False
+        self,
+        command,
+        *,
+        cwd=None,
+        env=None,
+        capture=False,
+        allow_failure=False,
+        timeout=None,
     ):
         try:
             result = subprocess.run(
@@ -118,7 +168,10 @@ class Kit:
                 text=True,
                 capture_output=capture,
                 check=False,
+                timeout=timeout,
             )
+        except subprocess.TimeoutExpired:
+            raise DevError(f"{Path(command[0]).name} timed out") from None
         except OSError as error:
             raise DevError(
                 f"Cannot run {Path(command[0]).name}: {error.strerror}"
@@ -148,9 +201,15 @@ class Kit:
         self.execute(["docker", "compose", "version"], capture=True)
         self.execute(["docker", "info", "--format", "{{.ServerVersion}}"], capture=True)
 
-    def environment(self):
+    def database_settings(self, allow_missing=False):
         backend_path, trace_path = self.backend / ".env.local", self.trace / ".env"
         backend, trace = read_env(backend_path), read_env(trace_path)
+        if not allow_missing and (
+            not backend_path.is_file() or not trace_path.is_file()
+        ):
+            raise DevError(
+                "Private database configuration is missing; run install first"
+            )
         if backend_path.exists() and not backend.get("POSTGRES_PASSWORD"):
             raise DevError(
                 "Existing backend .env.local needs POSTGRES_PASSWORD. No files changed."
@@ -159,21 +218,145 @@ class Kit:
             raise DevError(
                 "Existing AgentTrace .env needs DATABASE_URL. No files changed."
             )
-        database = urlparse(trace.get("DATABASE_URL", ""))
-        trace_password = unquote(database.password or "")
-        password = (
-            backend.get("POSTGRES_PASSWORD") or trace_password or secrets.token_hex(24)
-        )
-        if (
-            backend.get("POSTGRES_PASSWORD")
-            and trace_password
-            and password != trace_password
-        ):
+
+        def conflict(key):
             raise DevError(
-                "Existing backend and AgentTrace database credentials differ; reconcile them manually. No files changed."
+                f"Managed local database credentials or endpoint conflict in {key}; expected agenthub_user at localhost/127.0.0.1:5432/agenthub. No files changed."
             )
+
+        def endpoint(value, key, jdbc=False):
+            if jdbc:
+                if not value.startswith("jdbc:postgresql://"):
+                    conflict(key)
+                value = value.removeprefix("jdbc:")
+            try:
+                parsed = urlparse(value)
+                if (
+                    parsed.scheme not in ("postgresql", "postgres")
+                    or parsed.hostname not in ("localhost", "127.0.0.1")
+                    or (5432 if parsed.port is None else parsed.port) != 5432
+                    or unquote(parsed.path) != "/agenthub"
+                    or parsed.query
+                    or parsed.fragment
+                    or parsed.params
+                ):
+                    conflict(key)
+                if jdbc:
+                    if parsed.username or parsed.password:
+                        conflict(key)
+                    return ""
+                if (
+                    unquote(parsed.username or "") != "agenthub_user"
+                    or not parsed.password
+                ):
+                    conflict(key)
+                return unquote(parsed.password)
+            except ValueError:
+                conflict(key)
+
+        passwords = []
+        for source in (backend, os.environ):
+            if "POSTGRES_PASSWORD" in source:
+                if not source["POSTGRES_PASSWORD"]:
+                    conflict("POSTGRES_PASSWORD")
+                passwords.append(source["POSTGRES_PASSWORD"])
+        for source in (trace, os.environ):
+            if "DATABASE_URL" in source:
+                passwords.append(endpoint(source["DATABASE_URL"], "DATABASE_URL"))
+        properties = read_properties(backend_path)
+        file_settings = {
+            key: backend.get(key, value) if "." not in key else value
+            for key, value in properties.items()
+        }
+        for source in (file_settings, os.environ):
+            for key, value in source.items():
+                normalized = re.sub(r"[_.-]", "", key).lower()
+                if normalized == "springdatasourceurl":
+                    endpoint(value, key, jdbc=True)
+                elif normalized == "springdatasourceusername":
+                    if value != "agenthub_user":
+                        conflict(key)
+                elif normalized == "springdatasourcepassword":
+                    if value in ("${POSTGRES_PASSWORD}", "${POSTGRES_PASSWORD:}"):
+                        value = backend.get("POSTGRES_PASSWORD") or os.environ.get(
+                            "POSTGRES_PASSWORD", ""
+                        )
+                    if not value:
+                        conflict(key)
+                    passwords.append(value)
+                elif (
+                    normalized.startswith("springdatasource")
+                    and normalized != "springdatasourcedriverclassname"
+                ):
+                    conflict(key)
+                elif (
+                    normalized == "springdatasourcedriverclassname"
+                    and value != "org.postgresql.Driver"
+                ):
+                    conflict(key)
+                elif (
+                    normalized
+                    in (
+                        "springapplicationjson",
+                        "springconfiglocation",
+                        "springconfigadditionallocation",
+                        "springconfigimport",
+                    )
+                    and value
+                ):
+                    conflict(key)
+        for key in ("JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"):
+            if os.environ.get(key) or backend.get(key):
+                conflict(key)
+        password = passwords[0] if passwords else secrets.token_hex(24)
+        if any(value != password for value in passwords):
+            conflict("database passwords")
         if any(character in password for character in "\r\n\x00"):
             raise DevError("Database credentials must not contain control characters")
+        return password
+
+    def runtime_environment(self, service):
+        env = os.environ.copy()
+        if service == "frontend":
+            return env
+        password = self.database_settings()
+        env.update(
+            read_env(
+                self.backend / ".env.local"
+                if service == "backend"
+                else self.trace / ".env"
+            )
+        )
+        if service == "backend":
+            datasource = {
+                "url": "jdbc:postgresql://127.0.0.1:5432/agenthub",
+                "username": "agenthub_user",
+                "password": password,
+                "driver-class-name": "org.postgresql.Driver",
+            }
+            env.update(
+                {
+                    "SERVER_ADDRESS": "127.0.0.1",
+                    "POSTGRES_PASSWORD": password,
+                    "SPRING_DATASOURCE_URL": datasource["url"],
+                    "SPRING_DATASOURCE_USERNAME": datasource["username"],
+                    "SPRING_DATASOURCE_PASSWORD": password,
+                    "SPRING_APPLICATION_JSON": json.dumps(
+                        {"spring": {"datasource": datasource}}
+                    ),
+                }
+            )
+        else:
+            env["DATABASE_URL"] = (
+                "postgresql://agenthub_user:"
+                + quote(password, safe="")
+                + "@127.0.0.1:5432/agenthub"
+            )
+        return env
+
+    def environment(self):
+        backend_path, trace_path = self.backend / ".env.local", self.trace / ".env"
+        password = self.database_settings(allow_missing=True)
         # Generated passwords contain only hex; existing passwords remain byte-for-byte unchanged.
         backend_content = "\n".join(
             [
@@ -219,55 +402,182 @@ class Kit:
             "# VITE_* values are public; never add secrets.\nVITE_API_BASE_URL=\n",
         )
 
-    def discover_storage(self):
+    def discover_storage(self, adopt_legacy_volumes=False, known_config=None):
+        for parent in (self.root, self.backend):
+            for kind in ("postgres", "redis"):
+                path = parent / "docker_data" / kind
+                try:
+                    has_data = path.is_symlink() or (
+                        path.is_dir() and any(path.iterdir())
+                    )
+                except OSError:
+                    raise DevError(
+                        "Cannot inspect legacy bind storage. Make a backup and explicitly migrate/archive it before installing; no replacement will be provisioned."
+                    ) from None
+                if has_data:
+                    raise DevError(
+                        "Legacy bind data exists under docker_data. Make a backup and explicitly migrate/archive it before installing; no empty replacement will be provisioned."
+                    )
         suffix = hashlib.sha256(str(self.root).encode()).hexdigest()[:10]
         project = "agenthub-" + suffix
-        config = {
-            "project": project,
-            "postgres_volume": project + "-postgres",
-            "redis_volume": project + "-redis",
-            "postgres_container": project + "-postgres",
-            "redis_container": project + "-redis",
-        }
+        config = dict(
+            known_config
+            or {
+                "project": project,
+                "postgres_volume": project + "-postgres",
+                "redis_volume": project + "-redis",
+                "postgres_container": project + "-postgres",
+                "redis_container": project + "-redis",
+            }
+        )
+        for kind in ("postgres", "redis"):
+            config.setdefault(kind + "_external", False)
+
+        def metadata(command):
+            raw = self.execute(command, capture=True, allow_failure=True)
+            try:
+                data = json.loads(raw)
+                if isinstance(data, list):
+                    data = data[0] if data else None
+                return data if isinstance(data, dict) else None
+            except (ValueError, TypeError):
+                return None
+
+        owned, foreign = {}, False
         for kind, name, destination in (
             ("postgres", "agenthub-postgres", "/var/lib/postgresql/data"),
             ("redis", "agenthub-redis", "/data"),
         ):
-            # A formatted inspect avoids reading or printing container environment secrets.
-            command = [
-                "docker",
-                "inspect",
-                name,
-                "--format",
-                '{"Name":{{json .Name}},"Config":{"Labels":{{json .Config.Labels}}},"Mounts":{{json .Mounts}}}',
-            ]
-            raw = self.execute(command, capture=True, allow_failure=True)
-            try:
-                metadata = json.loads(raw)
-                if isinstance(metadata, list):
-                    metadata = metadata[0]
-                labels = metadata["Config"]["Labels"]
-                working_dir = Path(
-                    labels["com.docker.compose.project.working_dir"]
-                ).resolve()
-                if labels.get(
-                    "com.docker.compose.project"
-                ) != "agenthub-dev" or working_dir not in (self.backend, self.root):
-                    continue
-                mounts = [
-                    mount
-                    for mount in metadata["Mounts"]
-                    if mount.get("Destination") == destination
+            data = metadata(
+                [
+                    "docker",
+                    "inspect",
+                    name,
+                    "--format",
+                    '{"Name":{{json .Name}},"Config":{"Labels":{{json .Config.Labels}}},"Mounts":{{json .Mounts}}}',
                 ]
-                if len(mounts) != 1 or mounts[0].get("Type") != "volume":
-                    raise DevError(
-                        f"{name} uses an unsupported data mount; refusing to replace it"
-                    )
-                config["project"] = "agenthub-dev"
-                config[kind + "_volume"] = mounts[0]["Name"]
-                config[kind + "_container"] = name
-            except (ValueError, KeyError, IndexError, TypeError):
+            )
+            if not data:
                 continue
+            labels = data.get("Config", {}).get("Labels") or {}
+            working_dir = labels.get("com.docker.compose.project.working_dir")
+            if (
+                labels.get("com.docker.compose.project") != "agenthub-dev"
+                or not working_dir
+                or Path(working_dir).resolve() not in (self.backend, self.root)
+            ):
+                foreign = True
+                continue
+            mounts = [
+                mount
+                for mount in data.get("Mounts", [])
+                if mount.get("Destination") == destination
+            ]
+            if (
+                len(mounts) != 1
+                or mounts[0].get("Type") != "volume"
+                or not mounts[0].get("Name")
+            ):
+                raise DevError(
+                    "Legacy container uses bind or ambiguous storage. Make a backup and explicitly migrate its data before installing; no empty replacement will be provisioned."
+                )
+            owned[kind] = mounts[0]["Name"]
+        if foreign:
+            if owned or adopt_legacy_volumes or config["project"] == "agenthub-dev":
+                raise DevError(
+                    "Legacy containers belong to another checkout; refusing ambiguous storage ownership"
+                )
+            return config
+
+        expected_names = {
+            kind: "agenthub-dev_agenthub-" + kind + "-data"
+            for kind in ("postgres", "redis")
+        }
+        listed = self.execute(
+            [
+                "docker",
+                "volume",
+                "ls",
+                "--filter",
+                "label=com.docker.compose.project=agenthub-dev",
+                "--format",
+                "{{.Name}}",
+            ],
+            capture=True,
+        ).splitlines()
+        listed = [name.strip() for name in listed if name.strip()]
+        candidates = {"postgres": [], "redis": []}
+        for name in sorted(set(listed) | set(expected_names.values())):
+            data = metadata(
+                [
+                    "docker",
+                    "volume",
+                    "inspect",
+                    name,
+                    "--format",
+                    '{"Name":{{json .Name}},"Labels":{{json .Labels}}}',
+                ]
+            )
+            if not data:
+                if name in listed:
+                    raise DevError(
+                        "Cannot validate retained volume metadata; refusing to provision replacement storage"
+                    )
+                continue
+            labels = data.get("Labels") or {}
+            kind = next(
+                (
+                    kind
+                    for kind in candidates
+                    if labels.get("com.docker.compose.volume")
+                    == "agenthub-" + kind + "-data"
+                ),
+                None,
+            )
+            if labels.get("com.docker.compose.project") != "agenthub-dev" or not kind:
+                if name in expected_names.values():
+                    raise DevError(
+                        "Known legacy volume has conflicting ownership labels; refusing to adopt it"
+                    )
+                continue
+            owner = labels.get("com.agenthub.root") or labels.get(
+                "com.docker.compose.project.working_dir"
+            )
+            if owner and Path(owner).resolve() not in (self.root, self.backend):
+                raise DevError(
+                    "Retained volume belongs to another checkout; refusing to adopt it"
+                )
+            candidates[kind].append((name, bool(owner)))
+        for kind, matches in candidates.items():
+            names = {name for name, _ in matches}
+            if kind in owned:
+                names.add(owned[kind])
+            if len(names) > 1:
+                raise DevError(
+                    "Ambiguous retained volumes exist for "
+                    + kind
+                    + "; verify ownership and backup data before installing"
+                )
+            if matches:
+                name, owner_proven = matches[0]
+                remembered = known_config and known_config.get(kind + "_volume") == name
+                if not (owner_proven or owned or remembered):
+                    if not adopt_legacy_volumes or name != expected_names[kind]:
+                        raise DevError(
+                            "Retained legacy volume ownership is not tied to this checkout. After verifying its exact project/volume labels, rerun install --adopt-legacy-volumes. No files or containers changed."
+                        )
+                owned[kind] = name
+        if owned:
+            config["project"] = "agenthub-dev"
+            config.update(
+                {
+                    "postgres_container": "agenthub-postgres",
+                    "redis_container": "agenthub-redis",
+                }
+            )
+            for kind, name in owned.items():
+                config[kind + "_volume"] = name
+                config[kind + "_external"] = True
         return config
 
     def compose_document(self, config):
@@ -312,7 +622,7 @@ class Kit:
                     "name": config[kind + "_volume"],
                     **(
                         {"external": True}
-                        if config["project"] == "agenthub-dev"
+                        if config.get(kind + "_external", False)
                         else {}
                     ),
                 }
@@ -423,17 +733,15 @@ class Kit:
                 cwd=self.docs,
             )
 
-    def install(self, systemd=False):
+    def install(self, systemd=False, adopt_legacy_volumes=False):
+        self.database_settings(allow_missing=True)
         self.preflight()
+        config_path = self.state / "config.json"
+        known = json.loads(config_path.read_text()) if config_path.exists() else None
+        config = self.discover_storage(adopt_legacy_volumes, known)
         self.ensure_reference()
         self.environment()
         self.state.mkdir(mode=0o700, exist_ok=True)
-        config_path = self.state / "config.json"
-        config = (
-            json.loads(config_path.read_text())
-            if config_path.exists()
-            else self.discover_storage()
-        )
         config["mode"] = "systemd" if systemd else "portable"
         config_path.write_text(json.dumps(config, indent=2) + "\n")
         (self.state / "compose.yaml").write_text(
@@ -527,18 +835,7 @@ class Kit:
 
     def run(self, service):
         command, cwd = self.service_command(service)
-        env = os.environ.copy()
-        if service != "frontend":
-            env.update(
-                read_env(
-                    self.backend / ".env.local"
-                    if service == "backend"
-                    else self.trace / ".env"
-                )
-            )
-        if service == "backend":
-            env["SERVER_ADDRESS"] = "127.0.0.1"
-        self.execute(command, cwd=cwd, env=env)
+        self.execute(command, cwd=cwd, env=self.runtime_environment(service))
 
     def build(self):
         # Always invoke Gradle: its incremental inputs, not JAR existence, decide freshness.
@@ -546,6 +843,7 @@ class Kit:
 
     def db(self, action):
         if action == "start":
+            self.database_settings()
             self.execute(
                 ["docker", "network", "inspect", "agenthub-local"],
                 capture=True,
@@ -602,14 +900,22 @@ class Kit:
         raise DevError(f"{service} health timed out; run logs {service}")
 
     def start(self):
+        self.database_settings()
         self.preflight()
+        for service in SERVICES:
+            if self.alive(service):
+                raise DevError(
+                    f"{service} is already managed; use restart or stop it explicitly"
+                )
         self.ensure_ports()
         self.sync_trace()
         self.db("start")
         self.build()
+        acquired = []
         try:
             # Backend Flyway migrates first; Python startup is validation only.
             self.launch("backend")
+            acquired.append("backend")
             self.wait_http("backend", timeout=90)
             self.execute(
                 [
@@ -622,18 +928,43 @@ class Kit:
                     "from agenttrace.config import get_settings; from agenttrace.services.database import init_database; init_database(get_settings().database_url)",
                 ],
                 cwd=self.trace,
-                env={**os.environ, **read_env(self.trace / ".env")},
+                env=self.runtime_environment("api"),
             )
             for service in ("api", "worker", "frontend"):
                 self.launch(service)
+                acquired.append(service)
+                if service == "worker":
+                    self.wait_worker()
                 if service in HEALTH:
                     self.wait_http(service)
-            if not self.alive("worker"):
-                raise DevError("worker failed; run logs worker")
         except BaseException:
-            self.stop_apps()
+            if acquired:
+                self.stop_apps(list(reversed(acquired)))
             raise
         print("Ready: frontend http://localhost:5173; backend :8080; AgentTrace :8000")
+
+    def wait_worker(self, timeout=60, poll_interval=0.25):
+        deadline = time.monotonic() + timeout
+        env = self.runtime_environment("worker")
+        while time.monotonic() < deadline:
+            if not self.alive("worker"):
+                raise DevError("worker exited before becoming ready; run logs worker")
+            try:
+                self.execute(
+                    [
+                        str(self.trace / ".venv/bin/python"),
+                        "-m",
+                        "agenttrace.app.worker_health",
+                    ],
+                    cwd=self.trace,
+                    env=env,
+                    capture=True,
+                    timeout=min(5, max(0.01, deadline - time.monotonic())),
+                )
+                return
+            except DevError:
+                time.sleep(poll_interval)
+        raise DevError("worker readiness timed out; run logs worker")
 
     def registry(self):
         path = self.state / "pids.json"
@@ -668,6 +999,8 @@ class Kit:
         return bool(entry and self.process_matches(entry))
 
     def launch(self, service):
+        if self.alive(service):
+            raise DevError(service + " is already managed; use restart")
         if self.systemd:
             self.execute(["systemctl", "--user", "start", UNITS[service]])
             return
@@ -702,7 +1035,9 @@ class Kit:
         (self.state / "pids.json").write_text(json.dumps(entries))
 
     def stop_apps(self, services=None):
-        services = tuple(services or reversed(SERVICES))
+        services = tuple(reversed(SERVICES) if services is None else services)
+        if not services:
+            return
         if self.systemd:
             self.execute(
                 [
@@ -1053,6 +1388,12 @@ def main(argv=None):
             command.add_argument(
                 "--systemd", action="store_true", help="Use installed Linux user units"
             )
+        if action == "install":
+            command.add_argument(
+                "--adopt-legacy-volumes",
+                action="store_true",
+                help="Explicitly confirm ownership of retained agenthub-dev named volumes",
+            )
         if action == "debug":
             command.add_argument(
                 "--backend",
@@ -1092,7 +1433,7 @@ def main(argv=None):
     try:
         kit.layout()
         if arguments.action == "install":
-            kit.install(kit.systemd)
+            kit.install(kit.systemd, arguments.adopt_legacy_volumes)
         elif arguments.action == "debug":
             kit.debug(arguments.backend, arguments.worker_only)
         elif arguments.action == "check":

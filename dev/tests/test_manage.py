@@ -112,6 +112,74 @@ class DevelopmentKitTests(unittest.TestCase):
         )
         self.assertFalse((self.kit.trace / ".env").exists())
 
+    def test_managed_database_rejects_all_trace_endpoint_mismatches_before_writes(self):
+        backend = self.kit.backend / ".env.local"
+        trace = self.kit.trace / ".env"
+        backend.write_text("POSTGRES_PASSWORD=private-fixture\n")
+        urls = [
+            "postgresql://agenthub_user:private-fixture@remote.invalid:5432/agenthub",
+            "postgresql://agenthub_user:private-fixture@localhost:5433/agenthub",
+            "postgresql://agenthub_user:private-fixture@localhost:0/agenthub",
+            "postgresql://agenthub_user:private-fixture@localhost:5432/another",
+            "postgresql://another:private-fixture@localhost:5432/agenthub",
+            "mysql://agenthub_user:private-fixture@localhost:5432/agenthub",
+            "postgresql://agenthub_user@localhost:5432/agenthub",
+            "postgresql://agenthub_user:private-fixture@localhost:5432/agenthub?host=remote.invalid",
+        ]
+        for url in urls:
+            with self.subTest(url=url):
+                original = "DATABASE_URL=" + url + "\n"
+                trace.write_text(original)
+                with self.assertRaises(self.module.DevError) as raised:
+                    self.kit.environment()
+                self.assertNotIn("private-fixture", str(raised.exception))
+                self.assertEqual(trace.read_text(), original)
+                self.assertFalse((self.kit.frontend / ".env.local").exists())
+
+    def test_backend_properties_and_process_overrides_are_checked_before_start(self):
+        self.kit.environment()
+        backend = self.kit.backend / ".env.local"
+        original = backend.read_text()
+        overrides = [
+            ("spring.datasource.url", "jdbc:postgresql://remote.invalid:5432/agenthub"),
+            ("spring.datasource.username", "another"),
+            ("spring.datasource.password", "private-conflict"),
+        ]
+        for key, value in overrides:
+            with self.subTest(key=key):
+                backend.write_text(original + key + ": " + value + "\n")
+                with (
+                    self.assertRaises(self.module.DevError),
+                    patch.object(self.kit, "preflight"),
+                    patch.object(self.kit, "ensure_ports"),
+                    patch.object(self.kit, "db") as db,
+                    patch.object(self.kit, "launch") as launch,
+                ):
+                    self.kit.start()
+                db.assert_not_called()
+                launch.assert_not_called()
+        backend.write_text(original)
+        for key, value in [
+            ("SPRING_DATASOURCE_URL", "jdbc:postgresql://remote.invalid:5432/agenthub"),
+            ("SPRING_DATASOURCE_USERNAME", "another"),
+            ("SPRING_DATASOURCE_PASSWORD", "private-conflict"),
+            (
+                "DATABASE_URL",
+                "postgresql://agenthub_user:private-fixture@remote.invalid:5432/agenthub",
+            ),
+        ]:
+            with self.subTest(key=key), patch.dict(os.environ, {key: value}):
+                with (
+                    self.assertRaises(self.module.DevError),
+                    patch.object(self.kit, "preflight"),
+                    patch.object(self.kit, "ensure_ports"),
+                    patch.object(self.kit, "db") as db,
+                    patch.object(self.kit, "launch") as launch,
+                ):
+                    self.kit.start()
+                db.assert_not_called()
+                launch.assert_not_called()
+
     def test_compose_uses_loopback_ports_pinned_image_and_named_volumes(self):
         data = self.kit.compose_document(
             {
@@ -153,6 +221,8 @@ class DevelopmentKitTests(unittest.TestCase):
         }
 
         def inspect_result(command, **kwargs):
+            if command[1:3] == ["volume", "ls"]:
+                return ""
             return json.dumps([metadata]) if command[2] == "agenthub-postgres" else "[]"
 
         with patch.object(self.kit, "execute", side_effect=inspect_result):
@@ -266,6 +336,7 @@ class DevelopmentKitTests(unittest.TestCase):
         self.assertNotIn("secret-value", str(raised.exception))
 
     def test_failed_build_never_launches_applications(self):
+        self.kit.environment()
         with (
             patch.object(self.kit, "preflight"),
             patch.object(self.kit, "db"),
@@ -276,11 +347,13 @@ class DevelopmentKitTests(unittest.TestCase):
             ),
             patch.object(self.kit, "launch") as launch,
         ):
-            with self.assertRaises(self.module.DevError):
+            with self.assertRaises(self.module.DevError) as raised:
                 self.kit.start()
+        self.assertEqual(raised.exception.code, 9)
         launch.assert_not_called()
 
     def test_health_failure_stops_started_services_and_propagates(self):
+        self.kit.environment()
         with (
             patch.object(self.kit, "preflight"),
             patch.object(self.kit, "db"),
@@ -295,7 +368,78 @@ class DevelopmentKitTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(self.module.DevError, "health failed"):
                 self.kit.start()
-        stop.assert_called_once()
+        stop.assert_called_once_with(["backend"])
+
+    def test_preexisting_worker_is_never_stopped_by_a_failed_start(self):
+        self.kit.environment()
+        with (
+            patch.object(self.kit, "preflight"),
+            patch.object(self.kit, "ensure_ports"),
+            patch.object(
+                self.kit, "alive", side_effect=lambda service: service == "worker"
+            ),
+            patch.object(self.kit, "db") as db,
+            patch.object(self.kit, "stop_apps") as stop,
+        ):
+            with self.assertRaisesRegex(self.module.DevError, "already"):
+                self.kit.start()
+        db.assert_not_called()
+        stop.assert_not_called()
+
+    def test_worker_readiness_retries_pending_health_and_uses_private_runtime_environment(
+        self,
+    ):
+        self.kit.environment()
+        interpreter = self.kit.trace / ".venv/bin/python"
+        interpreter.parent.mkdir(parents=True)
+        count = self.root / "health-count"
+        interpreter.write_text(
+            "#!"
+            + sys.executable
+            + "\nimport os,pathlib,sys\np=pathlib.Path("
+            + repr(str(count))
+            + ")\nn=int(p.read_text()) if p.exists() else 0\np.write_text(str(n+1))\nassert os.getcwd() == "
+            + repr(str(self.kit.trace))
+            + '\nassert os.environ["DATABASE_URL"].startswith("postgresql://agenthub_user:")\nsys.exit(1 if n == 0 else 0)\n'
+        )
+        interpreter.chmod(0o755)
+        with patch.object(self.kit, "alive", return_value=True):
+            self.kit.wait_worker(timeout=2, poll_interval=0.01)
+        self.assertEqual(count.read_text(), "2")
+
+    def test_worker_readiness_that_never_succeeds_times_out(self):
+        self.kit.environment()
+        with (
+            patch.object(self.kit, "alive", return_value=True),
+            patch.object(
+                self.kit, "execute", side_effect=self.module.DevError("pending", 1)
+            ),
+        ):
+            with self.assertRaisesRegex(self.module.DevError, "readiness timed out"):
+                self.kit.wait_worker(timeout=0.03, poll_interval=0.005)
+
+    def test_worker_readiness_failure_rolls_back_only_acquired_services(self):
+        self.kit.environment()
+        with (
+            patch.object(self.kit, "preflight"),
+            patch.object(self.kit, "alive", return_value=False),
+            patch.object(self.kit, "ensure_ports"),
+            patch.object(self.kit, "sync_trace"),
+            patch.object(self.kit, "db"),
+            patch.object(self.kit, "build"),
+            patch.object(self.kit, "execute"),
+            patch.object(self.kit, "launch"),
+            patch.object(self.kit, "wait_http"),
+            patch.object(
+                self.kit,
+                "wait_worker",
+                side_effect=self.module.DevError("worker not ready"),
+            ),
+            patch.object(self.kit, "stop_apps") as stop,
+        ):
+            with self.assertRaisesRegex(self.module.DevError, "worker not ready"):
+                self.kit.start()
+        stop.assert_called_once_with(["worker", "api", "backend"])
 
     def test_occupied_application_port_is_rejected(self):
         import socket
@@ -335,6 +479,7 @@ class DevelopmentKitTests(unittest.TestCase):
     def test_portable_process_is_started_and_stopped_without_touching_other_processes(
         self,
     ):
+        self.kit.environment()
         script_dir = self.kit.backend / "dev"
         script_dir.mkdir()
         shutil.copyfile(SCRIPT, script_dir / "manage.py")
@@ -480,7 +625,11 @@ with open(os.environ['CALLS'], 'a') as output:
 if os.environ.get('FAIL_TOOL') == name: sys.exit(17)
 if name == 'node': print('v24.22.3')
 elif name == 'java': print('openjdk version "21.0.5"')
-elif name == 'docker' and sys.argv[1:2] == ['inspect']: print('[]')
+elif name == 'docker':
+ data=json.loads(pathlib.Path(os.environ['DOCKER_DATA']).read_text()) if os.environ.get('DOCKER_DATA') else {}
+ if sys.argv[1:2] == ['inspect']: print(json.dumps(data.get('containers',{}).get(sys.argv[2],[])))
+ elif sys.argv[1:3] == ['volume','ls']: print('\\n'.join(data.get('volumes',{})))
+ elif sys.argv[1:3] == ['volume','inspect']: print(json.dumps(data.get('volumes',{}).get(sys.argv[3],[])))
 elif name == 'uv' and sys.argv[1:2] == ['venv']:
  target=pathlib.Path(sys.argv[-1])/'bin'
  target.mkdir(parents=True,exist_ok=True)
@@ -493,13 +642,117 @@ elif name == 'uv' and sys.argv[1:2] == ['venv']:
         self.env = {**os.environ, "PATH": str(self.tools), "CALLS": str(self.log)}
         self.env.pop("JAVA_HOME", None)
 
-    def install(self, **env):
+    def install(self, extra_args=(), **env):
         return subprocess.run(
-            [sys.executable, str(SCRIPT), "--root", str(self.root), "install"],
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--root",
+                str(self.root),
+                "install",
+                *extra_args,
+            ],
             env={**self.env, **env},
             capture_output=True,
             text=True,
         )
+
+    def docker_fixture(self, containers=None, volumes=None):
+        path = self.root / "docker-metadata.json"
+        path.write_text(
+            json.dumps({"containers": containers or {}, "volumes": volumes or {}})
+        )
+        return {"DOCKER_DATA": str(path)}
+
+    def legacy_volume(self, kind, owner=None):
+        name = (
+            "agenthub-dev_agenthub-"
+            + ("postgres" if kind == "postgres" else "redis")
+            + "-data"
+        )
+        labels = {
+            "com.docker.compose.project": "agenthub-dev",
+            "com.docker.compose.volume": "agenthub-" + kind + "-data",
+        }
+        if owner:
+            labels["com.agenthub.root"] = str(owner)
+        return name, {"Name": name, "Labels": labels}
+
+    def test_retained_volumes_require_explicit_checkout_confirmation_without_owner_labels(
+        self,
+    ):
+        volumes = dict([self.legacy_volume("postgres"), self.legacy_volume("redis")])
+        env = self.docker_fixture(volumes=volumes)
+        denied = self.install(**env)
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("--adopt-legacy-volumes", denied.stderr)
+        self.assertFalse((self.root / "agenthub-backend/.env.local").exists())
+        result = self.install(extra_args=["--adopt-legacy-volumes"], **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = json.loads((self.root / ".agenthub-dev/config.json").read_text())
+        self.assertEqual(
+            config["postgres_volume"], "agenthub-dev_agenthub-postgres-data"
+        )
+        self.assertTrue(config["postgres_external"])
+        self.assertTrue(config["redis_external"])
+
+    def test_retained_volume_owner_metadata_allows_automatic_recovery(self):
+        env = self.docker_fixture(
+            volumes=dict([self.legacy_volume("postgres", self.root)])
+        )
+        result = self.install(**env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        compose = json.loads((self.root / ".agenthub-dev/compose.yaml").read_text())
+        self.assertTrue(compose["volumes"]["postgres"]["external"])
+        self.assertFalse(compose["volumes"]["redis"].get("external", False))
+
+    def test_single_existing_container_does_not_mark_a_new_volume_external(self):
+        container = {
+            "Name": "/agenthub-postgres",
+            "Config": {
+                "Labels": {
+                    "com.docker.compose.project": "agenthub-dev",
+                    "com.docker.compose.project.working_dir": str(
+                        self.root / "agenthub-backend"
+                    ),
+                }
+            },
+            "Mounts": [
+                {
+                    "Type": "volume",
+                    "Name": "existing-pg",
+                    "Destination": "/var/lib/postgresql/data",
+                }
+            ],
+        }
+        result = self.install(
+            **self.docker_fixture(containers={"agenthub-postgres": container})
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        compose = json.loads((self.root / ".agenthub-dev/compose.yaml").read_text())
+        self.assertEqual(
+            compose["volumes"]["postgres"], {"name": "existing-pg", "external": True}
+        )
+        self.assertFalse(compose["volumes"]["redis"].get("external", False))
+
+    def test_ambiguous_volumes_and_original_bind_data_fail_before_provisioning(self):
+        name, volume = self.legacy_volume("postgres", self.root)
+        duplicate = {**volume, "Name": "another-pg-volume"}
+        result = self.install(
+            **self.docker_fixture(
+                volumes={name: volume, "another-pg-volume": duplicate}
+            )
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / "agenthub-backend/.env.local").exists())
+        data = self.root / "agenthub-backend/docker_data/postgres/PG_VERSION"
+        data.parent.mkdir(parents=True)
+        data.write_text("16")
+        result = self.install(**self.docker_fixture())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("backup", result.stderr)
+        self.assertEqual(data.read_text(), "16")
+        self.assertFalse((self.root / ".agenthub-dev").exists())
 
     def test_install_runs_real_subprocess_boundaries_in_checkout_with_spaces(self):
         result = self.install()
