@@ -2,37 +2,32 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ENV_FILE="${ROOT_DIR}/.env.local"
+exec python3 - "${ROOT_DIR}" <<'PY'
+import os
+from pathlib import Path
+import sys
 
-if [[ -f "${ENV_FILE}" ]]; then
-  set -a
-  # shellcheck disable=SC1090
-  source "${ENV_FILE}"
-  set +a
-fi
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root / "dev"))
+from manage import read_env
 
-required_vars=(
-  GOOGLE_CLIENT_ID
-  GOOGLE_CLIENT_SECRET
-  GITHUB_CLIENT_ID
-  GITHUB_CLIENT_SECRET
+env_file = root / ".env.local"
+# Spring properties and secret values are configuration literals, never shell code.
+environment = {**os.environ, **read_env(env_file)}
+required = (
+    "GOOGLE_CLIENT_ID",
+    "GOOGLE_CLIENT_SECRET",
+    "GITHUB_CLIENT_ID",
+    "GITHUB_CLIENT_SECRET",
 )
+missing = [name for name in required if not environment.get(name)]
+if missing:
+    print(f"Missing OAuth env values in {env_file}: {' '.join(missing)}", file=sys.stderr)
+    print("Fill them after creating Google/GitHub OAuth apps, then run this script again.", file=sys.stderr)
+    raise SystemExit(1)
 
-missing_vars=()
-for var_name in "${required_vars[@]}"; do
-  if [[ -z "${!var_name:-}" ]]; then
-    missing_vars+=("${var_name}")
-  fi
-done
-
-if (( ${#missing_vars[@]} > 0 )); then
-  echo "Missing OAuth env values in ${ENV_FILE}: ${missing_vars[*]}" >&2
-  echo "Fill them after creating Google/GitHub OAuth apps, then run this script again." >&2
-  exit 1
-fi
-
-export SPRING_PROFILES_ACTIVE="${SPRING_PROFILES_ACTIVE:-oauth}"
-export AGENTHUB_FRONTEND_BASE_URL="${AGENTHUB_FRONTEND_BASE_URL:-http://localhost:5173}"
-
-cd "${ROOT_DIR}"
-exec ./gradlew bootRun
+environment["SPRING_PROFILES_ACTIVE"] = environment.get("SPRING_PROFILES_ACTIVE") or "oauth"
+environment["AGENTHUB_FRONTEND_BASE_URL"] = environment.get("AGENTHUB_FRONTEND_BASE_URL") or "http://localhost:5173"
+os.chdir(root)
+os.execve(root / "gradlew", [str(root / "gradlew"), "bootRun"], environment)
+PY
