@@ -136,6 +136,7 @@ def resolve_release(
     event: dict, event_name: str, github: GitHub
 ) -> dict[str, str] | None:
     revisions: dict[str, str] = {}
+    automatic_source = None
     if event_name == "workflow_run":
         run = event.get("workflow_run", {})
         if (
@@ -150,18 +151,24 @@ def resolve_release(
         ):
             raise ReleaseError("Untrusted CI repository")
         revisions["agenthub-backend"] = valid_sha(run.get("head_sha"))
+        automatic_source = "agenthub-backend"
     elif event_name == "repository_dispatch":
         payload = event.get("client_payload", {})
         source = payload.get("source_repo")
         if source not in {"finalyongoh/agenthub-frontend", "finalyongoh/agenttrace"}:
             raise ReleaseError("Untrusted source repository")
-        revisions[source.split("/", 1)[1]] = valid_sha(payload.get("source_sha"))
+        automatic_source = source.split("/", 1)[1]
+        revisions[automatic_source] = valid_sha(payload.get("source_sha"))
     elif event_name == "workflow_dispatch":
         for repo, key in REPOSITORIES.items():
             if value := event.get("inputs", {}).get(key):
                 revisions[repo] = valid_sha(value)
     else:
         raise ReleaseError("Unsupported deployment trigger")
+    if automatic_source and revisions[automatic_source] != valid_sha(
+        github.main_sha(automatic_source)
+    ):
+        return None
     for repo in REPOSITORIES:
         if repo not in revisions:
             revisions[repo] = valid_sha(github.main_sha(repo))
@@ -187,13 +194,17 @@ def main() -> int:
             event, os.environ["GITHUB_EVENT_NAME"], GitHub(os.environ["GH_TOKEN"])
         )
         if release is None:
-            print("No successful trusted main CI to deploy")
+            if output := os.getenv("GITHUB_OUTPUT"):
+                with open(output, "a") as stream:
+                    stream.write("resolved=false\n")
+            print("No current successful trusted main CI to deploy")
             return 0
         if args.output:
             args.output.write_text(json.dumps(release, indent=2) + "\n")
         if output := os.getenv("GITHUB_OUTPUT"):
             with open(output, "a") as stream:
                 stream.writelines(f"{key}={sha}\n" for key, sha in release.items())
+                stream.write("resolved=true\n")
         print(json.dumps(release))
         return 0
     except (ReleaseError, KeyError, json.JSONDecodeError, OSError) as error:

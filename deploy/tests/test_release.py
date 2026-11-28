@@ -1,4 +1,11 @@
 import socket
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+from unittest.mock import patch
 import unittest
 
 from deploy.release import ReleaseError, resolve_release, validate_host, validate_path
@@ -54,7 +61,7 @@ class ReleaseTests(unittest.TestCase):
         event = {
             "client_payload": {
                 "source_repo": "finalyongoh/agenttrace",
-                "source_sha": "d" * 40,
+                "source_sha": "c" * 40,
             }
         }
         release = resolve_release(event, "repository_dispatch", github)
@@ -63,20 +70,127 @@ class ReleaseTests(unittest.TestCase):
             {
                 "backend_sha": "a" * 40,
                 "frontend_sha": "b" * 40,
-                "agenttrace_sha": "d" * 40,
+                "agenttrace_sha": "c" * 40,
             },
         )
-        self.assertCountEqual(
-            github.resolutions, ["agenthub-backend", "agenthub-frontend"]
-        )
+        self.assertCountEqual(github.resolutions, list(SHAS))
         self.assertCountEqual(
             github.checks,
             [
                 ("agenthub-backend", "a" * 40),
                 ("agenthub-frontend", "b" * 40),
-                ("agenttrace", "d" * 40),
+                ("agenttrace", "c" * 40),
             ],
         )
+
+    def test_superseded_automatic_dispatches_skip_before_resolving_other_repositories(
+        self,
+    ):
+        for repo in ("agenthub-frontend", "agenttrace"):
+            with self.subTest(repo=repo):
+                github = GitHubDouble()
+                release = resolve_release(
+                    {
+                        "client_payload": {
+                            "source_repo": "finalyongoh/" + repo,
+                            "source_sha": "f" * 40,
+                        }
+                    },
+                    "repository_dispatch",
+                    github,
+                )
+                self.assertIsNone(release)
+                self.assertEqual(github.resolutions, [repo])
+                self.assertEqual(github.checks, [])
+
+    def test_superseded_successful_backend_ci_skips_before_release_verification(self):
+        github = GitHubDouble()
+        event = {
+            "workflow_run": {
+                "conclusion": "success",
+                "event": "push",
+                "head_branch": "main",
+                "head_repository": {"full_name": "finalyongoh/agenthub-backend"},
+                "head_sha": "f" * 40,
+            }
+        }
+        self.assertIsNone(resolve_release(event, "workflow_run", github))
+        self.assertEqual(github.resolutions, ["agenthub-backend"])
+        self.assertEqual(github.checks, [])
+
+    def test_current_backend_ci_builds_verified_release(self):
+        github = GitHubDouble()
+        event = {
+            "workflow_run": {
+                "conclusion": "success",
+                "event": "push",
+                "head_branch": "main",
+                "head_repository": {"full_name": "finalyongoh/agenthub-backend"},
+                "head_sha": SHAS["agenthub-backend"],
+            }
+        }
+        release = resolve_release(event, "workflow_run", github)
+        self.assertEqual(release["backend_sha"], SHAS["agenthub-backend"])
+        self.assertCountEqual(github.resolutions, list(SHAS))
+        self.assertCountEqual(github.checks, list(SHAS.items()))
+
+    def test_cli_resolution_emits_gate_and_only_current_manifest(self):
+        from deploy.release import main
+
+        for source_sha, resolved in [("f" * 40, False), (SHAS["agenttrace"], True)]:
+            with (
+                self.subTest(resolved=resolved),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                directory = Path(temporary)
+                event = directory / "event.json"
+                event.write_text(
+                    json.dumps(
+                        {
+                            "client_payload": {
+                                "source_repo": "finalyongoh/agenttrace",
+                                "source_sha": source_sha,
+                            }
+                        }
+                    )
+                )
+                output = directory / "outputs"
+                manifest = directory / "release.json"
+                environment = {
+                    "GITHUB_EVENT_PATH": str(event),
+                    "GITHUB_EVENT_NAME": "repository_dispatch",
+                    "GITHUB_OUTPUT": str(output),
+                    "GH_TOKEN": "synthetic-private-token",
+                    "SERVER_HOST": "127.0.0.1",
+                    "DEPLOY_PATH": "/srv/agenthub",
+                    "SERVER_HOST_FINGERPRINT": "SHA256:" + "A" * 43,
+                }
+                stdout = io.StringIO()
+                with (
+                    patch.dict(os.environ, environment),
+                    patch("sys.argv", ["release.py", "--output", str(manifest)]),
+                    patch("deploy.release.GitHub", return_value=GitHubDouble()),
+                    contextlib.redirect_stdout(stdout),
+                ):
+                    self.assertEqual(main(), 0)
+                if resolved:
+                    expected = {
+                        "backend_sha": "a" * 40,
+                        "frontend_sha": "b" * 40,
+                        "agenttrace_sha": "c" * 40,
+                    }
+                    self.assertEqual(json.loads(manifest.read_text()), expected)
+                    self.assertEqual(
+                        dict(
+                            line.split("=", 1)
+                            for line in output.read_text().splitlines()
+                        ),
+                        {**expected, "resolved": "true"},
+                    )
+                else:
+                    self.assertEqual(output.read_text(), "resolved=false\n")
+                    self.assertFalse(manifest.exists())
+                self.assertNotIn("synthetic-private-token", stdout.getvalue())
 
     def test_untrusted_repo_and_malformed_sha_fail_before_network(self):
         for repo, sha in [

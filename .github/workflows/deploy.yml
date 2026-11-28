@@ -35,9 +35,11 @@ jobs:
     if: >-
       vars.AGENTHUB_DEPLOY_ENABLED == 'true' &&
       github.repository == 'finalyongoh/agenthub-backend' &&
+      (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') &&
       (github.event_name != 'workflow_run' ||
        (github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main' &&
         github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
     environment: production
@@ -45,6 +47,7 @@ jobs:
       - name: Checkout trusted deployment coordinator
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: main
           path: control
           persist-credentials: false
       - name: Verify destination and resolve successful revisions
@@ -56,6 +59,7 @@ jobs:
           SERVER_HOST_FINGERPRINT: ${{ secrets.SERVER_HOST_FINGERPRINT }}
         run: python3 control/deploy/release.py --output release.json
       - name: Checkout exact backend
+        if: steps.release.outputs.resolved == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: finalyongoh/agenthub-backend
@@ -64,6 +68,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Checkout exact frontend
+        if: steps.release.outputs.resolved == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: finalyongoh/agenthub-frontend
@@ -71,6 +76,7 @@ jobs:
           path: agenthub-frontend
           persist-credentials: false
       - name: Checkout exact AgentTrace
+        if: steps.release.outputs.resolved == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: finalyongoh/agenttrace
@@ -78,21 +84,26 @@ jobs:
           path: agenttrace
           persist-credentials: false
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: steps.release.outputs.resolved == 'true'
         with:
           distribution: temurin
           java-version: '21'
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: steps.release.outputs.resolved == 'true'
         with:
           node-version-file: agenthub-frontend/.node-version
       - name: Build the verified backend
+        if: steps.release.outputs.resolved == 'true'
         working-directory: agenthub-backend
         run: ./gradlew bootJar --no-daemon
       - name: Build the verified frontend
+        if: steps.release.outputs.resolved == 'true'
         working-directory: agenthub-frontend
         run: |
           npm ci
           npm run build
       - name: Prepare immutable release bundle
+        if: steps.release.outputs.resolved == 'true'
         run: |
           mkdir bundle
           for repo in agenthub-backend agenthub-frontend agenttrace; do
@@ -105,6 +116,7 @@ jobs:
           cp agenthub-backend/deploy/docker-compose.prod.yml bundle/docker-compose.prod.yml
           cp release.json bundle/release.json
       - name: Upload immutable release
+        if: steps.release.outputs.resolved == 'true'
         uses: appleboy/scp-action@ff85246acaad7bdce478db94a363cd2bf7c90345 # v1.0.0
         with:
           host: ${{ secrets.SERVER_HOST }}
@@ -117,6 +129,7 @@ jobs:
           target: ${{ secrets.DEPLOY_PATH }}/releases/${{ github.run_id }}-${{ github.run_attempt }}
           strip_components: 1
       - name: Activate verified release
+        if: steps.release.outputs.resolved == 'true'
         uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
         env:
           DEPLOY_ROOT: ${{ secrets.DEPLOY_PATH }}
