@@ -71,7 +71,7 @@
 
 - [x] Re-run all quality suites, real database tests, frontend browser smoke and dependency scans.
 - [x] Review the complete changes independently; fix material findings with regression cases.
-- [ ] Push feature branches, verify hosted CI and report exact completed work and external blockers. Do not claim deployment recovery without a successful deployment.
+- [x] Push feature branches, verify hosted CI and report exact completed work and external blockers. Do not claim deployment recovery without a successful deployment.
 
 ## Verification evidence
 
@@ -82,3 +82,7 @@
 - Real install and reinstall succeed in a separate checkout whose path contains spaces; private bytes/modes and the pinned reference revision remain intact. Occupied-port startup refuses before provisioning or starting services.
 - Real all-container startup uses only disposable volumes/networks with no published ports: PostgreSQL, Redis, backend, API, worker and frontend all become healthy. V1 and V2 migrations succeed; URI-delimiter passwords connect through separate PGPASSWORD; worker health succeeds after an actual queue poll.
 - Hosted CI, merge and current-checkout application are subsequent operational checks. Production is deliberately disabled; no remote host or DNS has been changed.
+
+## Existing-database catalog follow-up
+
+The first current-checkout adoption correctly refused thirteen CHECK definitions whose stored varchar/text array-cast representation differed from a dump-restored copy. A disposable clone reproducing both the original catalog definitions and the fourteen legacy repository columns fails with the original validator and passes explicit reconciliation with canonical comparison. Actual CHECK definitions remain unchanged; changed allowed-value sets and operators are rejected. Current-checkout activation follows this fix through a separately checked PR.
