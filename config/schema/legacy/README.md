@@ -1,0 +1,1 @@
+This SQL predates Flyway activation and was never an applied migration. Its repository_analyses columns differ from the current JPA entity. It is retained only as historical context; the executable V1 baseline preserves the current shared schema.

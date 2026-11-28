@@ -20,7 +20,6 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
-import org.springframework.test.context.jdbc.Sql;
 import org.springframework.transaction.annotation.Transactional;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -28,7 +27,7 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.utility.DockerImageName;
 
 @SpringBootTest(
-    properties = {"spring.jpa.hibernate.ddl-auto=create-drop", "github.sync.enabled=false"})
+    properties = {"spring.jpa.hibernate.ddl-auto=validate", "github.sync.enabled=false"})
 @Testcontainers
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @Transactional
@@ -74,7 +73,6 @@ class PostgresPersistenceIntegrationTest {
   }
 
   @Test
-  @Sql("/shared-analysis-schema.sql")
   void readsPythonAnalysisJsonAndKoreanReportUsingPostgresCasts() {
     AgentRepository repository =
         repositories.saveAndFlush(

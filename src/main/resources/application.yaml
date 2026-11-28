@@ -18,10 +18,15 @@ spring:
     password: ${POSTGRES_PASSWORD:agenthub_password}
     driver-class-name: org.postgresql.Driver
 
-  # JPA 설정 (개발 초기에는 테이블 자동 생성을 위해 update 권장)
+  flyway:
+    enabled: true
+    baseline-on-migrate: false
+    default-schema: public
+
+  # Flyway owns DDL; Hibernate verifies entity mappings.
   jpa:
     hibernate:
-      ddl-auto: update
+      ddl-auto: validate
     show-sql: true
     properties:
       hibernate:
@@ -29,7 +34,7 @@ spring:
         dialect: org.hibernate.dialect.PostgreSQLDialect
   batch:
     jdbc:
-      initialize-schema: always
+      initialize-schema: never
     job:
       enabled: false
 
