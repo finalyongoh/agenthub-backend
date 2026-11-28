@@ -1,15 +1,13 @@
-version: '3.8'
-
 services:
   # 1. PostgreSQL 설정
   agenthub-db:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:0.8.7-pg16
     container_name: agenthub-postgres
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_USER: agenthub_user
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agenthub_password}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD through --env-file .env.local}
       POSTGRES_DB: agenthub
       TZ: Asia/Seoul
     volumes:
@@ -21,8 +19,12 @@ services:
     image: redis:7-alpine
     container_name: agenthub-redis
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     command: redis-server --appendonly yes
     volumes:
       - ./docker_data/redis:/data
     restart: always
+
+networks:
+  default:
+    name: agenthub-local

@@ -46,3 +46,7 @@ out/
 .env.*
 !.env.example
 !.env.local.example
+
+# Local Python-based development and deployment helpers
+__pycache__/
+*.py[cod]

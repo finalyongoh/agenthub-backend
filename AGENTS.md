@@ -15,13 +15,16 @@
 
 ## RTK 사용
 
-- 일반 shell 명령을 실행할 때는 `/Users/wolyong/.codex/RTK.md` 지침을 따른다.
 - shell 명령은 기본적으로 `rtk` prefix를 붙여 실행한다. 예: `rtk git status`, `rtk ./gradlew test`.
 - RTK 상태 확인이 필요하면 `rtk --version`, `rtk gain`, `which rtk`를 사용한다.
 - `rtk`가 보이지 않으면 작업을 진행하기 전에 사용자에게 RTK 설정이 필요하다고 안내한다.
 - context-mode MCP의 `ctx_execute`, `ctx_batch_execute`처럼 sandbox 내부에서 처리용 명령을 실행하는 경우에는 해당 도구의 지침을 우선한다.
 
 ## 변경 원칙
+
+- 공통 환경 설치·실행은 `dev/README.md`와 `python3 dev/manage.py`를 따른다. 설정에 특정 PC의 홈 경로를 넣지 않는다.
+- 완료 전 `./gradlew check integrationTest dependencyCoordinates`와 `python3 -m unittest discover -s dev/tests -v`, `python3 -m unittest discover -s deploy/tests -v`를 실행한다.
+- 공유 DB 스키마는 Flyway가 관리한다. 기존 DB 등록·명시적 레거시 정리는 `config/schema/README.md`를 따르며 `baselineOnMigrate`로 검증을 우회하지 않는다.
 
 - backend 코드 변경은 현재 repository 패턴을 따른다.
 - 문서와 코드가 충돌하면 `finalyongoh/docs`를 우선 기준으로 삼고, 충돌 사실을 사용자에게 보고한다.

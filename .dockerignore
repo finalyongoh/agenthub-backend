@@ -6,3 +6,9 @@ img
 .idea
 *.iml
 .DS_Store
+.env
+.env.*
+!.env.example
+!.env.local.example
+.vscode
+.superpowers
