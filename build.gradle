@@ -1,6 +1,8 @@
 plugins {
 	id 'java'
-	id 'org.springframework.boot' version '4.0.6'
+	id 'pmd'
+	id 'com.diffplug.spotless' version '8.12.0'
+	id 'org.springframework.boot' version '4.0.10'
 	id 'io.spring.dependency-management' version '1.1.7'
 }
 
@@ -43,4 +45,101 @@ dependencies {
 
 tasks.named('test') {
 	useJUnitPlatform()
+}
+
+// Detect test side effects in versioned files, even when a test itself passes.
+def testWorkspaceSnapshot = [:]
+tasks.named('test') {
+    doFirst {
+        def tracked = providers.exec { commandLine 'git', 'ls-files', '-z' }.standardOutput.asText.get().split('\u0000')
+        testWorkspaceSnapshot = tracked.findAll { file(it).isFile() }.collectEntries {
+            [(it): java.security.MessageDigest.getInstance('SHA-256').digest(file(it).bytes).encodeHex().toString()]
+        }
+    }
+    doLast {
+        def modified = testWorkspaceSnapshot.findAll { path, checksum ->
+            !file(path).isFile() || java.security.MessageDigest.getInstance('SHA-256').digest(file(path).bytes).encodeHex().toString() != checksum
+        }.keySet()
+        if (!modified.empty) {
+            throw new GradleException("Tests modified tracked files: ${modified.join(', ')}")
+        }
+    }
+}
+
+sourceSets {
+    integrationTest {
+        compileClasspath += sourceSets.main.output
+        runtimeClasspath += sourceSets.main.output
+    }
+    schemaExport {
+        compileClasspath += sourceSets.main.output
+        runtimeClasspath += sourceSets.main.output
+    }
+}
+configurations {
+    integrationTestImplementation.extendsFrom testImplementation
+    integrationTestRuntimeOnly.extendsFrom testRuntimeOnly
+    schemaExportImplementation.extendsFrom testImplementation
+    schemaExportRuntimeOnly.extendsFrom testRuntimeOnly
+}
+dependencies {
+    integrationTestImplementation 'org.testcontainers:testcontainers-junit-jupiter'
+    integrationTestImplementation 'org.testcontainers:testcontainers-postgresql'
+}
+tasks.register('integrationTest', Test) {
+    description = 'Runs database contracts against disposable PostgreSQL/pgvector containers (requires Docker).'
+    group = 'verification'
+    testClassesDirs = sourceSets.integrationTest.output.classesDirs
+    classpath = sourceSets.integrationTest.runtimeClasspath
+    useJUnitPlatform()
+    shouldRunAfter test
+}
+tasks.register('schemaExport', Test) {
+    description = 'Exports Hibernate PostgreSQL DDL to build/schema/schema.sql without connecting to a user database.'
+    group = 'documentation'
+    testClassesDirs = sourceSets.schemaExport.output.classesDirs
+    classpath = sourceSets.schemaExport.runtimeClasspath
+    useJUnitPlatform()
+    def targetFile = layout.buildDirectory.file('schema/schema.sql')
+    outputs.file targetFile
+    systemProperty 'schema.export.path', targetFile.get().asFile.absolutePath
+    doFirst {
+        targetFile.get().asFile.parentFile.mkdirs()
+        delete targetFile
+    }
+}
+tasks.register('dependencyCoordinates') {
+    description = 'Writes resolved runtime package versions for external vulnerability scanning.'
+    group = 'verification'
+    def reportFile = layout.buildDirectory.file('reports/dependencies/runtime.json')
+    outputs.file reportFile
+    outputs.upToDateWhen { false }
+    doLast {
+        def coordinates = configurations.runtimeClasspath.resolvedConfiguration.resolvedArtifacts.collect {
+            [group: it.moduleVersion.id.group, name: it.name, version: it.moduleVersion.id.version]
+        }.unique().sort { a, b -> "${a.group}:${a.name}" <=> "${b.group}:${b.name}" }
+        reportFile.get().asFile.parentFile.mkdirs()
+        reportFile.get().asFile.text = groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(coordinates)) + '\n'
+    }
+}
+spotless {
+    // Enforce the standard on changed/new Java files without an unrelated whole-tree rewrite.
+    ratchetFrom '474bd2e1530544d42c01ded5bd15ccdd9eea9b34'
+    java {
+        target 'src/**/*.java'
+        googleJavaFormat('2.0.0')
+    }
+}
+pmd {
+    toolVersion = '7.30.0'
+    consoleOutput = true
+    ruleSets = []
+    ruleSetFiles = files('config/pmd/ruleset.xml')
+}
+tasks.withType(JavaCompile).configureEach {
+    options.compilerArgs += ['-Xlint:removal', '-Werror']
+}
+
+tasks.withType(Pmd).configureEach {
+    classpath += files(javaToolchains.launcherFor(java.toolchain).get().metadata.installationPath.file('lib/jrt-fs.jar'))
 }
