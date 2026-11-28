@@ -40,11 +40,11 @@
 **Files:** All `.github/workflows/*`, backend `deploy/` scripts/Compose, workflow/deploy tests.
 **Interfaces:** Consumes Task 1 commands and pinned runtime versions. Dispatch payload carries `source_repo`, `source_sha`; deploy resolves remaining repository SHAs exactly once.
 
-- [ ] Add executable regression tests for success/failure decisions, malformed SHAs and invalid/unresolvable hosts.
-- [ ] Gate source dispatches on CI success, consolidate deploy orchestration, validate exact source revisions and serialize deployments.
-- [ ] Include Worker, correct callback URL, HTTP failure-aware health checks and deployment diagnostics.
-- [ ] Enable main protection with required CI contexts, PRs, force/deletion protection and no mandatory sole-author review.
-- [ ] Verify workflows and actual branch protection; commit the delivery changes.
+- [x] Add executable regression tests for success/failure decisions, malformed SHAs and invalid/unresolvable hosts.
+- [x] Gate source dispatches on CI success, consolidate deploy orchestration, validate exact source revisions and serialize deployments.
+- [x] Include Worker, correct callback URL, HTTP failure-aware health checks and deployment diagnostics.
+- [x] Enable main protection with required CI contexts, PRs, force/deletion protection and no mandatory sole-author review.
+- [x] Verify workflows and actual branch protection; commit the delivery changes.
 
 ### Task 3: Versioned database initialization
 
@@ -69,6 +69,16 @@
 
 ### Task 5: Integrated verification and review
 
-- [ ] Re-run all quality suites, real database tests, frontend browser smoke and dependency scans.
+- [x] Re-run all quality suites, real database tests, frontend browser smoke and dependency scans.
 - [x] Review the complete changes independently; fix material findings with regression cases.
 - [ ] Push feature branches, verify hosted CI and report exact completed work and external blockers. Do not claim deployment recovery without a successful deployment.
+
+## Verification evidence
+
+- Python: 311 offline unit tests, 11 disposable PostgreSQL integration tests, lint/format and type checking with zero errors.
+- Backend: 37 unit tests, 22 disposable PostgreSQL integration tests, explicit schema export and executable JAR/image build; 129 resolved Maven packages with no known OSV matches.
+- Frontend: 13 unit and 3 intercepted-API browser tests, lint/format/build and zero npm audit findings. Docs: 98 tests and locked dependency audit.
+- Development/delivery: 46 kit tests, 15 release tests, 3 literal OAuth launcher tests and all seven workflows checked by actionlint 1.7.12.
+- Real install and reinstall succeed in a separate checkout whose path contains spaces; private bytes/modes and the pinned reference revision remain intact. Occupied-port startup refuses before provisioning or starting services.
+- Real all-container startup uses only disposable volumes/networks with no published ports: PostgreSQL, Redis, backend, API, worker and frontend all become healthy. V1 and V2 migrations succeed; URI-delimiter passwords connect through separate PGPASSWORD; worker health succeeds after an actual queue poll.
+- Hosted CI, merge and current-checkout application are subsequent operational checks. Production is deliberately disabled; no remote host or DNS has been changed.

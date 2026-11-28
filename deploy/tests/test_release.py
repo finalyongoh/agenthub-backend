@@ -1,12 +1,12 @@
-import socket
 import contextlib
 import io
 import json
 import os
-from pathlib import Path
+import socket
 import tempfile
-from unittest.mock import patch
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from deploy.release import ReleaseError, resolve_release, validate_host, validate_path
 
