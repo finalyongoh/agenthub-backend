@@ -30,10 +30,10 @@
 **Files:** Python `pyproject.toml`, `uv.lock`, tests/integration assets; frontend `package*.json`, source tests/configs; backend `build.gradle`, wrapper and tests.
 **Interfaces:** Produces per-repository quality commands consumed by Task 2 and Task 4. Preserve `python scripts/quality.py check` and `npm run check`.
 
-- [ ] Reproduce registry advisory findings; upgrade supported compatible dependencies and inspect release guidance.
-- [ ] Add frontend behavioral tests and Java checks; fix schema dumping side effects with a regression test and move generation to an explicit task.
-- [ ] Add isolated real PostgreSQL integration tests; keep fast/offline checks separate.
-- [ ] Run all repository checks, advisory scans and clean-tree checks; commit verified changes.
+- [x] Reproduce registry advisory findings; upgrade supported compatible dependencies and inspect release guidance.
+- [x] Add frontend behavioral tests and Java checks; fix schema dumping side effects with a regression test and move generation to an explicit task.
+- [x] Add isolated real PostgreSQL integration tests; keep fast/offline checks separate.
+- [x] Run all repository checks, advisory scans and clean-tree checks; commit verified changes.
 
 ### Task 2: Safe CI, repository rules and deployment
 
@@ -51,24 +51,24 @@
 **Files:** Backend migrations/resources, Python initialization configuration, isolated database tests.
 **Interfaces:** Backend owns versioned shared schema; Python may validate or initialize only its explicitly versioned contract. Agree this boundary before implementation.
 
-- [ ] Inventory current Hibernate and Python DDL against a disposable database.
-- [ ] Write fresh and existing-schema adoption tests including pgvector and shared tables.
-- [ ] Add established migration tooling; disable uncontrolled production DDL only after disposable compatibility tests pass.
-- [ ] Verify idempotent initialization, retained rows and incompatible-schema rejection; commit.
+- [x] Inventory current Hibernate and Python DDL against a disposable database.
+- [x] Write fresh and existing-schema adoption tests including pgvector and shared tables.
+- [x] Add established migration tooling; disable uncontrolled production DDL only after disposable compatibility tests pass.
+- [x] Verify idempotent initialization, retained rows and incompatible-schema rejection; commit.
 
 ### Task 4: Portable development installation and execution
 
 **Files:** Backend `dev/` installer, lifecycle scripts, Compose overlay, shared IDE assets; per-repo environment examples/ignore files and docs.
 **Interfaces:** Installation root contains sibling `agenttrace`, `agenthub-frontend`, `agenthub-backend`, `docs`; generate absolute runtime files from discovered paths. Backend debug points to AgentTrace port 8000 after stopping its managed API instance.
 
-- [ ] Write lifecycle/install behavior tests for missing dependencies, spaces, ports, stale JAR rebuild and failure propagation.
-- [ ] Implement tracked setup and checks, consistent runtime selection, safe environment generation and secret preservation.
-- [ ] Share editor settings, debug configs, explicit managed/IDE modes, loopback-only Compose and one coherent execution guide.
+- [x] Write lifecycle/install behavior tests for missing dependencies, spaces, ports, stale JAR rebuild and failure propagation.
+- [x] Implement tracked setup and checks, consistent runtime selection, safe environment generation and secret preservation.
+- [x] Share editor settings, debug configs, explicit managed/IDE modes, loopback-only Compose and one coherent execution guide.
 - [ ] Correct outdated paths, reference-document pinning and all conflicting setup instructions.
 - [ ] Verify a clean installation in a separate directory, then update the authorized local environment and verify health.
 
 ### Task 5: Integrated verification and review
 
 - [ ] Re-run all quality suites, real database tests, frontend browser smoke and dependency scans.
-- [ ] Review the complete changes independently; fix material findings with regression cases.
+- [x] Review the complete changes independently; fix material findings with regression cases.
 - [ ] Push feature branches, verify hosted CI and report exact completed work and external blockers. Do not claim deployment recovery without a successful deployment.
