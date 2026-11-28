@@ -1,9 +1,12 @@
 package com.yongoh.agenthub_backend.global.schema;
 
+import static java.util.Map.entry;
+
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -17,6 +20,23 @@ import org.springframework.jdbc.datasource.init.ScriptUtils;
 
 /** Explicit adoption of the pre-Flyway shared schema; never invoked during application startup. */
 public final class SchemaAdopter {
+  private static final Map<String, String> LEGACY_DEFAULTS =
+      Map.ofEntries(
+          entry("github_id", ""),
+          entry("full_name", ""),
+          entry("owner", ""),
+          entry("name", ""),
+          entry("stars", "0"),
+          entry("forks", "0"),
+          entry("watchers", "0"),
+          entry("open_issues", "0"),
+          entry("archived", "false"),
+          entry("fork", "false"),
+          entry("agent_score", "0"),
+          entry("is_agent_related", "false"),
+          entry("created_at", "now()"),
+          entry("updated_at", "now()"));
+
   private SchemaAdopter() {}
 
   public static void main(String[] args) throws Exception {
@@ -25,7 +45,11 @@ public final class SchemaAdopter {
             requiredEnvironment("SCHEMA_ADOPT_JDBC_URL"),
             requiredEnvironment("SCHEMA_ADOPT_USERNAME"),
             requiredEnvironment("SCHEMA_ADOPT_PASSWORD"));
-    adopt(datasource);
+    boolean reconcileLegacy = Arrays.asList(args).contains("--reconcile-legacy");
+    if (args.length != (reconcileLegacy ? 1 : 0)) {
+      throw new IllegalArgumentException("Only supported argument: --reconcile-legacy");
+    }
+    adopt(datasource, reconcileLegacy);
     System.out.println("Shared schema validated and adopted at version 1.");
   }
 
@@ -38,7 +62,11 @@ public final class SchemaAdopter {
   }
 
   public static void adopt(DataSource datasource) throws Exception {
-    validateExistingSchema(datasource);
+    adopt(datasource, false);
+  }
+
+  public static void adopt(DataSource datasource, boolean reconcileLegacy) throws Exception {
+    validateExistingSchema(datasource, reconcileLegacy);
     var flyway =
         Flyway.configure()
             .dataSource(datasource)
@@ -55,14 +83,19 @@ public final class SchemaAdopter {
     }
   }
 
-  private static void validateExistingSchema(DataSource datasource) throws Exception {
+  private static void validateExistingSchema(DataSource datasource, boolean reconcileLegacy)
+      throws Exception {
     String shadow = "agenthub_expected_" + UUID.randomUUID().toString().replace("-", "");
     String baseline =
         new ClassPathResource("db/migration/V1__baseline_shared_schema.sql")
             .getContentAsString(StandardCharsets.UTF_8);
     // The extension lives in public; all owned tables are built in a transaction-local shadow.
     String expectedDdl =
-        baseline.replace("public.", shadow + ".").replace(shadow + ".vector", "public.vector");
+        baseline
+            .replace("public.", shadow + ".")
+            .replace(shadow + ".vector", "public.vector")
+            .replaceAll("(?m)^CREATE EXTENSION[^;]+;", "")
+            .replaceAll("(?m)^COMMENT ON EXTENSION[^;]+;", "");
     try (Connection connection = datasource.getConnection()) {
       connection.setAutoCommit(false);
       try {
@@ -75,22 +108,98 @@ public final class SchemaAdopter {
             connection, new ByteArrayResource(expectedDdl.getBytes(StandardCharsets.UTF_8)));
         Map<String, List<String>> expected = describe(connection, shadow);
         Map<String, List<String>> actual = describe(connection, "public");
-        List<String> mismatches = new ArrayList<>();
-        expected.forEach((table, contract) -> {
-          if (!contract.equals(actual.get(table))) {
-            mismatches.add(table);
-          }
-        });
+        List<String> mismatches = mismatches(expected, actual);
         if (!mismatches.isEmpty()) {
-          throw new IllegalStateException(
-              "Schema mismatch in owned tables: "
-                  + String.join(", ", mismatches)
-                  + ". Reconcile schema before adoption; no baseline was written.");
+          if (!reconcileLegacy || !isKnownLegacy(expected, actual, mismatches)) {
+            throw mismatch(mismatches);
+          }
+          reconcileRepositories(connection, expected);
+          List<String> remaining = mismatches(expected, describe(connection, "public"));
+          if (!remaining.isEmpty()) {
+            throw mismatch(remaining);
+          }
+          try (var statement = connection.createStatement()) {
+            statement.execute("DROP SCHEMA " + shadow + " CASCADE");
+          }
+          connection.commit();
         }
       } finally {
-        // This includes extension/comment operations, shadow tables and indexes, even on failure.
+        // Validation is rollback-only; reconciliation commits only after full validation and shadow
+        // cleanup.
         connection.rollback();
       }
+    }
+  }
+
+  private static List<String> mismatches(
+      Map<String, List<String>> expected, Map<String, List<String>> actual) {
+    List<String> mismatches = new ArrayList<>();
+    expected.forEach((table, contract) -> {
+      if (!contract.equals(actual.get(table))) mismatches.add(table);
+    });
+    return mismatches;
+  }
+
+  private static IllegalStateException mismatch(List<String> tables) {
+    return new IllegalStateException(
+        "Schema mismatch in owned tables: "
+            + String.join(", ", tables)
+            + ". Only the exact known Python legacy repositories schema can be reconciled; no baseline was written.");
+  }
+
+  private static boolean isKnownLegacy(
+      Map<String, List<String>> expected,
+      Map<String, List<String>> actual,
+      List<String> differences) {
+    if (!differences.equals(List.of("repositories"))) return false;
+    List<String> legacy =
+        expected.get("repositories").stream()
+            .map(contract -> {
+              if (!contract.startsWith("column:")) return contract;
+              String[] parts = contract.split(":", -1);
+              String legacyDefault = LEGACY_DEFAULTS.get(parts[1]);
+              if (legacyDefault == null) return contract;
+              return "column:" + parts[1] + ":" + parts[2] + ":false:" + legacyDefault;
+            })
+            .sorted()
+            .toList();
+    return legacy.equals(actual.get("repositories"));
+  }
+
+  private static void reconcileRepositories(
+      Connection connection, Map<String, List<String>> expected) throws SQLException {
+    try (var statement = connection.createStatement()) {
+      statement.execute("LOCK TABLE public.repositories IN ACCESS EXCLUSIVE MODE");
+    }
+    Map<String, List<String>> lockedActual = describe(connection, "public");
+    List<String> differences = mismatches(expected, lockedActual);
+    if (!isKnownLegacy(expected, lockedActual, differences)) throw mismatch(differences);
+    List<String> nullableColumns = new ArrayList<>();
+    for (String column : LEGACY_DEFAULTS.keySet().stream().sorted().toList()) {
+      try (var statement = connection.createStatement();
+          var result =
+              statement.executeQuery(
+                  "SELECT count(*) FROM public.repositories WHERE " + column + " IS NULL")) {
+        result.next();
+        if (result.getLong(1) != 0) nullableColumns.add(column);
+      }
+    }
+    if (!nullableColumns.isEmpty()) {
+      throw new IllegalStateException(
+          "Legacy repositories contains NULL values in required columns: "
+              + String.join(", ", nullableColumns)
+              + ". Resolve existing data explicitly; no values or schema were changed.");
+    }
+    List<String> changes = new ArrayList<>();
+    LEGACY_DEFAULTS.entrySet().stream()
+        .sorted(Map.Entry.comparingByKey())
+        .forEach(entry -> {
+          changes.add("ALTER COLUMN " + entry.getKey() + " SET NOT NULL");
+          if (!entry.getValue().isEmpty())
+            changes.add("ALTER COLUMN " + entry.getKey() + " DROP DEFAULT");
+        });
+    try (var statement = connection.createStatement()) {
+      statement.execute("ALTER TABLE public.repositories " + String.join(", ", changes));
     }
   }
 
@@ -127,6 +236,9 @@ public final class SchemaAdopter {
                   .getString(2)
                   .replace(schema + ".", "")
                   .replace("public.", "")
+                  // PostgreSQL stores both implicit timestamp precision and explicit (6) at
+                  // microsecond resolution.
+                  .replace(":timestamp with time zone:", ":timestamp(6) with time zone:")
                   .replaceAll("CREATE (UNIQUE )?INDEX \\S+ ON ", "CREATE $1INDEX ON ");
           tables.computeIfAbsent(results.getString(1), ignored -> new ArrayList<>()).add(contract);
         }

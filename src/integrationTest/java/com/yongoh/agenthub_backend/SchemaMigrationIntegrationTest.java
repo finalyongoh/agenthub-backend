@@ -119,6 +119,136 @@ class SchemaMigrationIntegrationTest {
         .isZero();
   }
 
+  private void initializeLegacyRepositories() throws Exception {
+    initializeExistingSchema();
+    for (String name :
+        new String[] {
+          "github_id",
+          "full_name",
+          "owner",
+          "name",
+          "stars",
+          "forks",
+          "watchers",
+          "open_issues",
+          "archived",
+          "fork",
+          "agent_score",
+          "is_agent_related",
+          "created_at",
+          "updated_at"
+        }) {
+      jdbc.execute("alter table repositories alter column " + name + " drop not null");
+    }
+    for (String name : new String[] {"stars", "forks", "watchers", "open_issues", "agent_score"}) {
+      jdbc.execute("alter table repositories alter column " + name + " set default 0");
+    }
+    for (String name : new String[] {"archived", "fork", "is_agent_related"}) {
+      jdbc.execute("alter table repositories alter column " + name + " set default false");
+    }
+    for (String name : new String[] {"created_at", "updated_at"}) {
+      jdbc.execute(
+          "alter table repositories alter column "
+              + name
+              + " type timestamptz, alter column "
+              + name
+              + " set default now()");
+    }
+    jdbc.execute(
+        "insert into repositories(id,github_id,full_name,owner,name,stars,forks,watchers,open_issues,archived,fork,agent_score,is_agent_related,created_at,updated_at) values ('00000000-0000-0000-0000-000000000002',123,'한글/project','한글','project',17,3,4,2,false,true,42,true,'2026-11-28T01:02:03.123456Z','2026-11-28T02:03:04.654321Z')");
+  }
+
+  private String repositoryRow() {
+    return jdbc.queryForObject("select row_to_json(r)::text from repositories r", String.class);
+  }
+
+  private String columnMetadata() {
+    return jdbc.queryForObject(
+        "select json_agg(c order by table_name,ordinal_position)::text from (select table_name,ordinal_position,column_name,column_default,is_nullable,data_type,character_maximum_length,datetime_precision from information_schema.columns where table_schema='public') c",
+        String.class);
+  }
+
+  @Test
+  void reconcilesOnlyKnownLegacyContractAndRetainsEveryRepositoryValue() throws Exception {
+    initializeLegacyRepositories();
+    String before = repositoryRow();
+    assertThat(
+            jdbc.queryForObject(
+                "select datetime_precision from information_schema.columns where table_schema='public' and table_name='repositories' and column_name='created_at'",
+                Integer.class))
+        .isEqualTo(6);
+    SchemaAdopter.adopt(datasource, true);
+    SchemaAdopter.adopt(datasource, true);
+    assertThat(repositoryRow()).isEqualTo(before);
+    assertThat(
+            jdbc.queryForObject(
+                "select count(*) from information_schema.columns where table_schema='public' and table_name='repositories' and is_nullable='NO'",
+                Integer.class))
+        .isEqualTo(15);
+    assertThat(
+            jdbc.queryForObject(
+                "select count(*) from information_schema.columns where table_schema='public' and table_name='repositories' and column_default is not null",
+                Integer.class))
+        .isZero();
+    assertThat(
+            jdbc.queryForObject(
+                "select count(*) from flyway_schema_history where type='BASELINE'", Integer.class))
+        .isEqualTo(1);
+    assertThat(flyway.migrate().migrationsExecuted).isZero();
+  }
+
+  @Test
+  void standardAdoptionRequiresOptInForLegacyReconciliation() throws Exception {
+    initializeLegacyRepositories();
+    String before = columnMetadata();
+    assertThatThrownBy(() -> SchemaAdopter.adopt(datasource))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("Schema mismatch");
+    assertThat(columnMetadata()).isEqualTo(before);
+    assertThat(
+            jdbc.queryForObject("select to_regclass('public.flyway_schema_history')", String.class))
+        .isNull();
+  }
+
+  @Test
+  void rejectsNullLegacyValuesWithoutBackfillOrSchemaChanges() throws Exception {
+    initializeLegacyRepositories();
+    jdbc.execute("update repositories set stars=null");
+    String columns = columnMetadata();
+    String row = repositoryRow();
+    assertThatThrownBy(() -> SchemaAdopter.adopt(datasource, true))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("NULL")
+        .hasMessageContaining("stars");
+    assertThat(columnMetadata()).isEqualTo(columns);
+    assertThat(repositoryRow()).isEqualTo(row);
+    assertThat(
+            jdbc.queryForObject("select to_regclass('public.flyway_schema_history')", String.class))
+        .isNull();
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "alter table users alter column nickname drop not null",
+        "alter table repositories alter column stars set default 99",
+        "alter table repositories alter column created_at type timestamptz(5)"
+      })
+  void legacyOptInRejectsUnknownDriftWithoutChangingSchema(String drift) throws Exception {
+    initializeLegacyRepositories();
+    jdbc.execute(drift);
+    String columns = columnMetadata();
+    String row = repositoryRow();
+    assertThatThrownBy(() -> SchemaAdopter.adopt(datasource, true))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("Schema mismatch");
+    assertThat(columnMetadata()).isEqualTo(columns);
+    assertThat(repositoryRow()).isEqualTo(row);
+    assertThat(
+            jdbc.queryForObject("select to_regclass('public.flyway_schema_history')", String.class))
+        .isNull();
+  }
+
   @Test
   void refusesNonemptySchemaWithoutExplicitAdoption() {
     jdbc.execute("create table users(user_id uuid primary key)");

@@ -151,4 +151,7 @@ tasks.register('schemaAdopt', JavaExec) {
     group = 'database'
     classpath = sourceSets.main.runtimeClasspath
     mainClass = 'com.yongoh.agenthub_backend.global.schema.SchemaAdopter'
+    if (providers.gradleProperty('reconcileLegacy').getOrElse('false').toBoolean()) {
+        args '--reconcile-legacy'
+    }
 }
