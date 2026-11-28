@@ -79,12 +79,14 @@ AgentTrace가 떠 있지 않으면 분석 요청은 실패하고, 수집·점수
 
 ## 로컬 실행
 
+전체 개발환경은 [공통 개발환경 안내](dev/README.md)를 따릅니다. 설치 후 `python3 dev/manage.py start`로 실행하고, IDE 디버깅 전 `python3 dev/manage.py debug`로 포트를 인계합니다.
+
 ```bash
-docker compose up -d          # PostgreSQL(pgvector:pg16) + Redis
-GITHUB_TOKEN=... ./gradlew bootRun
+python3 dev/manage.py install
+python3 dev/manage.py start
 ```
 
-`docker-compose.yml`은 PostgreSQL을 5432, Redis를 6379로 띄웁니다. 스키마는 JPA가 생성합니다.
+`docker-compose.yml`은 PostgreSQL을 5432, Redis를 6379로 띄우는 기본 파일입니다. 공통 개발 키트는 데이터 볼륨과 loopback 바인딩을 관리합니다. 스키마는 Flyway가 생성·변경하고 JPA와 AgentTrace는 이를 검증합니다. 기존 DB는 [명시적 스키마 등록 안내](config/schema/README.md)를 먼저 따릅니다.
 
 수집을 바로 확인하려면 관리자 계정으로 배치를 호출합니다.
 
@@ -110,8 +112,10 @@ docker exec -it agenthub-postgres psql -U agenthub_user -d agenthub
 `oauth` 프로필을 켜고 각 OAuth 앱의 client 값을 환경변수로 넘깁니다.
 
 ```bash
-cp .env.local.example .env.local
-./scripts/run-oauth-local.sh
+python3 dev/manage.py install
+# 기존 .env.local에서 OAuth client 값과 SPRING_PROFILES_ACTIVE=oauth를 설정합니다.
+python3 dev/manage.py debug --backend
+./gradlew bootRun
 ```
 
 OAuth 앱에 등록할 callback URL:
@@ -124,7 +128,8 @@ http://localhost:8080/login/oauth2/code/github
 ## 테스트
 
 ```bash
-./gradlew test
+./gradlew check
+./gradlew integrationTest
 ```
 
 ## 관련 저장소

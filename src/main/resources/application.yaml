@@ -18,10 +18,15 @@ spring:
     password: ${POSTGRES_PASSWORD:agenthub_password}
     driver-class-name: org.postgresql.Driver
 
-  # JPA 설정 (개발 초기에는 테이블 자동 생성을 위해 update 권장)
+  flyway:
+    enabled: true
+    baseline-on-migrate: false
+    default-schema: public
+
+  # Flyway owns DDL; Hibernate verifies entity mappings.
   jpa:
     hibernate:
-      ddl-auto: update
+      ddl-auto: validate
     show-sql: true
     properties:
       hibernate:
@@ -29,7 +34,7 @@ spring:
         dialect: org.hibernate.dialect.PostgreSQLDialect
   batch:
     jdbc:
-      initialize-schema: always
+      initialize-schema: never
     job:
       enabled: false
 
@@ -47,7 +52,7 @@ agenthub:
   images:
     directory: "${AGENTHUB_IMAGE_DIRECTORY:img}"
   translation:
-    enabled: ${AGENTHUB_TRANSLATION_ENABLED:true}
+    enabled: ${AGENTHUB_TRANSLATION_ENABLED:false}
     base-url: "${AGENTHUB_TRANSLATION_BASE_URL:https://gms.ssafy.io/gmsapi/api.openai.com/v1}"
     api-key: "${GMS_KEY:${GMS_API_KEY:}}"
     model: "${AGENTHUB_TRANSLATION_MODEL:gpt-4o-mini}"
@@ -63,7 +68,7 @@ github:
     token: "${GITHUB_TOKEN:}"
     version: "2022-11-28"
   sync:
-    enabled: true
+    enabled: ${GITHUB_SYNC_ENABLED:false}
     cron: "0 0 3 * * *"
     max-repositories-per-run: 100
     readme-max-length: 100000

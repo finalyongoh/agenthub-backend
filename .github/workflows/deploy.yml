@@ -1,163 +1,148 @@
-name: Deploy AgentHub
+name: Deploy verified AgentHub release
 
 on:
-  push:
+  workflow_run:
+    workflows: [Backend CI]
+    types: [completed]
     branches: [main]
   repository_dispatch:
-    types: [agenttrace-updated]
+    types: [verified-source-updated]
   workflow_dispatch:
+    inputs:
+      backend_sha:
+        description: 'Optional verified main commit (40-character SHA)'
+        required: false
+        type: string
+      frontend_sha:
+        description: 'Optional verified main commit (40-character SHA)'
+        required: false
+        type: string
+      agenttrace_sha:
+        description: 'Optional verified main commit (40-character SHA)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: agenthub-production
+  cancel-in-progress: false
 
 jobs:
   deploy:
-    if: github.repository_owner == 'finalyongoh'
+    if: >-
+      vars.AGENTHUB_DEPLOY_ENABLED == 'true' &&
+      github.repository == 'finalyongoh/agenthub-backend' &&
+      (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
+    environment: production
     steps:
-      - name: Checkout backend
-        uses: actions/checkout@v4
+      - name: Checkout trusted deployment coordinator
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: main
+          path: control
+          persist-credentials: false
+      - name: Verify destination and resolve successful revisions
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.REPO_ACCESS_TOKEN }}
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          SERVER_HOST_FINGERPRINT: ${{ secrets.SERVER_HOST_FINGERPRINT }}
+        run: python3 control/deploy/release.py --output release.json
+      - name: Checkout exact backend
+        if: steps.release.outputs.resolved == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: finalyongoh/agenthub-backend
+          ref: ${{ steps.release.outputs.backend_sha }}
           path: agenthub-backend
-
-      - name: Checkout frontend
-        uses: actions/checkout@v4
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Checkout exact frontend
+        if: steps.release.outputs.resolved == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: finalyongoh/agenthub-frontend
-          ref: main
-          token: ${{ secrets.REPO_ACCESS_TOKEN }}
+          ref: ${{ steps.release.outputs.frontend_sha }}
           path: agenthub-frontend
-
-      - name: Checkout AgentTrace
-        uses: actions/checkout@v4
+          persist-credentials: false
+      - name: Checkout exact AgentTrace
+        if: steps.release.outputs.resolved == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: finalyongoh/agenttrace
-          ref: main
-          token: ${{ secrets.REPO_ACCESS_TOKEN }}
+          ref: ${{ steps.release.outputs.agenttrace_sha }}
           path: agenttrace
-
-      - name: Build backend
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: steps.release.outputs.resolved == 'true'
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: steps.release.outputs.resolved == 'true'
+        with:
+          node-version-file: agenthub-frontend/.node-version
+      - name: Build the verified backend
+        if: steps.release.outputs.resolved == 'true'
         working-directory: agenthub-backend
-        run: |
-          chmod +x ./gradlew
-          ./gradlew test bootJar --no-daemon
-
-      - name: Build frontend
+        run: ./gradlew bootJar --no-daemon
+      - name: Build the verified frontend
+        if: steps.release.outputs.resolved == 'true'
         working-directory: agenthub-frontend
         run: |
           npm ci
           npm run build
-
-      - name: Prepare deploy bundle
+      - name: Prepare immutable release bundle
+        if: steps.release.outputs.resolved == 'true'
         run: |
-          mkdir -p bundle
-          rsync -a --delete \
-            --exclude '.git' \
-            --exclude '.gradle' \
-            --exclude 'build' \
-            --exclude 'docker_data' \
-            agenthub-backend bundle/
-          rsync -a --delete \
-            --exclude '.git' \
-            --exclude 'node_modules' \
-            --exclude 'dist' \
-            agenthub-frontend bundle/
-          rsync -a --delete \
-            --exclude '.git' \
-            --exclude '.env' \
-            --exclude '.venv' \
-            --exclude '__pycache__' \
-            --exclude '.pytest_cache' \
-            --exclude 'data' \
-            agenttrace bundle/
+          mkdir bundle
+          for repo in agenthub-backend agenthub-frontend agenttrace; do
+            rsync -a --exclude='.git' --exclude='.env' --exclude='.env.*' \
+              --exclude='.venv' --exclude='.gradle' --exclude='.superpowers' \
+              --exclude='node_modules' --exclude='build' --exclude='dist' \
+              --exclude='docker_data' --exclude='img' --exclude='__pycache__' \
+              --exclude='.pytest_cache' --exclude='data' "$repo" bundle/
+          done
           cp agenthub-backend/deploy/docker-compose.prod.yml bundle/docker-compose.prod.yml
-
-      - name: Upload bundle
-        uses: appleboy/scp-action@v0.1.7
+          cp release.json bundle/release.json
+      - name: Upload immutable release
+        if: steps.release.outputs.resolved == 'true'
+        uses: appleboy/scp-action@ff85246acaad7bdce478db94a363cd2bf7c90345 # v1.0.0
         with:
           host: ${{ secrets.SERVER_HOST }}
           port: ${{ secrets.SERVER_PORT }}
           username: ${{ secrets.SERVER_USER }}
           password: ${{ secrets.SERVER_PASSWORD }}
-          source: "bundle/*"
-          target: ${{ secrets.DEPLOY_PATH }}-incoming-${{ github.run_id }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          fingerprint: ${{ secrets.SERVER_HOST_FINGERPRINT }}
+          source: bundle/*
+          target: ${{ secrets.DEPLOY_PATH }}/releases/${{ github.run_id }}-${{ github.run_attempt }}
           strip_components: 1
-          rm: true
-
-      - name: Restart containers
-        uses: appleboy/ssh-action@v1.2.0
+      - name: Activate verified release
+        if: steps.release.outputs.resolved == 'true'
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
+        env:
+          DEPLOY_ROOT: ${{ secrets.DEPLOY_PATH }}
+          RELEASE_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          ADOPT_EXISTING_SCHEMA: ${{ vars.AGENTHUB_ADOPT_EXISTING_SCHEMA }}
+          RECONCILE_LEGACY_SCHEMA: ${{ vars.AGENTHUB_RECONCILE_LEGACY_SCHEMA }}
         with:
           host: ${{ secrets.SERVER_HOST }}
           port: ${{ secrets.SERVER_PORT }}
           username: ${{ secrets.SERVER_USER }}
           password: ${{ secrets.SERVER_PASSWORD }}
-          script: |
-            set -eu
-            DEPLOY_PATH="${{ secrets.DEPLOY_PATH }}"
-            INCOMING_PATH="${{ secrets.DEPLOY_PATH }}-incoming-${{ github.run_id }}"
-            (
-              flock -w 600 9
-              mkdir -p "$DEPLOY_PATH"
-              rm -rf \
-                "$DEPLOY_PATH/agenthub-backend" \
-                "$DEPLOY_PATH/agenthub-frontend" \
-                "$DEPLOY_PATH/agenttrace" \
-                "$DEPLOY_PATH/docker-compose.prod.yml"
-              cp -a "$INCOMING_PATH"/. "$DEPLOY_PATH"/
-              rm -rf "$INCOMING_PATH"
-              cd "$DEPLOY_PATH"
-              if [ -f .env ]; then
-                set -a
-                . ./.env
-                set +a
-              fi
-              GOOGLE_CLIENT_ID_FROM_SECRET='${{ secrets.GOOGLE_CLIENT_ID }}'
-              GOOGLE_CLIENT_SECRET_FROM_SECRET='${{ secrets.GOOGLE_CLIENT_SECRET }}'
-              GITHUB_CLIENT_ID_FROM_SECRET='${{ secrets.OAUTH_GITHUB_CLIENT_ID }}'
-              GITHUB_CLIENT_SECRET_FROM_SECRET='${{ secrets.OAUTH_GITHUB_CLIENT_SECRET }}'
-              GOOGLE_CLIENT_ID="${GOOGLE_CLIENT_ID_FROM_SECRET:-${GOOGLE_CLIENT_ID:-}}"
-              GOOGLE_CLIENT_SECRET="${GOOGLE_CLIENT_SECRET_FROM_SECRET:-${GOOGLE_CLIENT_SECRET:-}}"
-              GITHUB_CLIENT_ID="${GITHUB_CLIENT_ID_FROM_SECRET:-${GITHUB_CLIENT_ID:-}}"
-              GITHUB_CLIENT_SECRET="${GITHUB_CLIENT_SECRET_FROM_SECRET:-${GITHUB_CLIENT_SECRET:-}}"
-              {
-                printf 'POSTGRES_PASSWORD=%s\n' '${{ secrets.POSTGRES_PASSWORD }}'
-                printf 'AGENTHUB_JWT_SECRET=%s\n' '${{ secrets.AGENTHUB_JWT_SECRET }}'
-                printf 'GITHUB_TOKEN_FOR_APP=%s\n' '${{ secrets.APP_GITHUB_TOKEN }}'
-                printf 'GMS_API_KEY=%s\n' '${{ secrets.GMS_API_KEY }}'
-                if [ -n "$GOOGLE_CLIENT_ID" ] && [ -n "$GOOGLE_CLIENT_SECRET" ] && [ -n "$GITHUB_CLIENT_ID" ] && [ -n "$GITHUB_CLIENT_SECRET" ]; then
-                  printf 'SPRING_PROFILES_ACTIVE=%s\n' 'prod,oauth'
-                  printf 'GOOGLE_CLIENT_ID=%s\n' "$GOOGLE_CLIENT_ID"
-                  printf 'GOOGLE_CLIENT_SECRET=%s\n' "$GOOGLE_CLIENT_SECRET"
-                  printf 'GITHUB_CLIENT_ID=%s\n' "$GITHUB_CLIENT_ID"
-                  printf 'GITHUB_CLIENT_SECRET=%s\n' "$GITHUB_CLIENT_SECRET"
-                else
-                  printf 'SPRING_PROFILES_ACTIVE=%s\n' 'prod'
-                fi
-              } > .env
-              docker compose -f docker-compose.prod.yml up -d --build agenthub-postgres agenthub-redis agenttrace agenthub-backend
-              for attempt in $(seq 1 30); do
-                backend_health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' agenthub-backend 2>/dev/null || true)"
-                agenttrace_health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' agenttrace 2>/dev/null || true)"
-                if [ "$backend_health" = "healthy" ] && [ "$agenttrace_health" = "healthy" ]; then
-                  break
-                fi
-                if [ "$attempt" -eq 30 ]; then
-                  docker compose -f docker-compose.prod.yml ps
-                  docker logs --tail 100 agenthub-backend || true
-                  docker logs --tail 100 agenttrace || true
-                  exit 1
-                fi
-                sleep 5
-              done
-              docker compose -f docker-compose.prod.yml up -d --build --force-recreate --no-deps agenthub-frontend
-              for attempt in $(seq 1 12); do
-                frontend_status="$(docker inspect -f '{{.State.Status}}' agenthub-frontend 2>/dev/null || true)"
-                if [ "$frontend_status" = "running" ]; then
-                  break
-                fi
-                if [ "$attempt" -eq 12 ]; then
-                  docker logs --tail 100 agenthub-frontend || true
-                  exit 1
-                fi
-                sleep 5
-              done
-              docker compose -f docker-compose.prod.yml ps
-              docker image prune -f
-            ) 9>/tmp/agenthub-deploy.lock
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          fingerprint: ${{ secrets.SERVER_HOST_FINGERPRINT }}
+          envs: DEPLOY_ROOT,RELEASE_ID,ADOPT_EXISTING_SCHEMA,RECONCILE_LEGACY_SCHEMA
+          command_timeout: 20m
+          script_path: control/deploy/remote.sh

@@ -2,14 +2,14 @@ name: agenthub
 
 services:
   agenthub-postgres:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:0.8.7-pg16
     container_name: agenthub-postgres
     ports:
       - "127.0.0.1:15432:5432"
     environment:
       POSTGRES_DB: agenthub
       POSTGRES_USER: agenthub_user
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a server-side database password}
       TZ: Asia/Seoul
     volumes:
       - agenthub_postgres_data:/var/lib/postgresql/data
@@ -23,9 +23,14 @@ services:
       retries: 5
 
   agenthub-redis:
-    image: redis:7-alpine
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     container_name: agenthub-redis
     command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
     volumes:
       - agenthub_redis_data:/data
     networks:
@@ -37,16 +42,20 @@ services:
     build:
       context: ./agenttrace
     environment:
-      OPENAI_API_KEY: ${GMS_API_KEY}
-      OPENAI_API_BASE: https://gms.ssafy.io/gmsapi/api.openai.com/v1
+      AGENTTRACE_OPENAI_API_KEY: ${AGENTTRACE_OPENAI_API_KEY:-}
+      AGENTTRACE_OPENAI_API_BASE: ${AGENTTRACE_OPENAI_API_BASE:-https://api.openai.com/v1}
       AGENTTRACE_SUMMARY_MODEL: gpt-4o-mini
-      DATABASE_URL: postgresql://agenthub_user:${POSTGRES_PASSWORD}@agenthub-postgres:5432/agenthub
+      DATABASE_URL: postgresql://agenthub_user@agenthub-postgres:5432/agenthub
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      AGENTS_CALLBACK_URL: http://agenthub-backend:8080/api/v1/internal/analysis/callback
       LANGSMITH_TRACING: "false"
       TZ: Asia/Seoul
     expose:
       - "8000"
     depends_on:
       agenthub-postgres:
+        condition: service_healthy
+      agenthub-backend:
         condition: service_healthy
     networks:
       - agenthub_internal
@@ -63,12 +72,14 @@ services:
     container_name: agenttrace-worker
     build:
       context: ./agenttrace
-    command: ["uv", "run", "agenttrace-worker"]
+    command: ["uv", "run", "--locked", "--no-sync", "agenttrace-worker"]
     environment:
-      OPENAI_API_KEY: ${GMS_API_KEY}
-      OPENAI_API_BASE: https://gms.ssafy.io/gmsapi/api.openai.com/v1
+      AGENTTRACE_OPENAI_API_KEY: ${AGENTTRACE_OPENAI_API_KEY:-}
+      AGENTTRACE_OPENAI_API_BASE: ${AGENTTRACE_OPENAI_API_BASE:-https://api.openai.com/v1}
       AGENTTRACE_SUMMARY_MODEL: gpt-4o-mini
-      DATABASE_URL: postgresql://agenthub_user:${POSTGRES_PASSWORD}@agenthub-postgres:5432/agenthub
+      DATABASE_URL: postgresql://agenthub_user@agenthub-postgres:5432/agenthub
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      AGENTS_CALLBACK_URL: http://agenthub-backend:8080/api/v1/internal/analysis/callback
       LANGSMITH_TRACING: "false"
       TZ: Asia/Seoul
     depends_on:
@@ -80,6 +91,12 @@ services:
       - agenthub_internal
     restart: unless-stopped
     mem_limit: 768m
+    healthcheck:
+      test: ["CMD", "uv", "run", "--locked", "--no-sync", "python", "-m", "agenttrace.app.worker_health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
 
   agenthub-backend:
     container_name: agenthub-backend
@@ -92,13 +109,13 @@ services:
       SPRING_DATA_REDIS_HOST: agenthub-redis
       SPRING_DATA_REDIS_PORT: 6379
       SPRING_JPA_SHOW_SQL: "false"
-      SPRING_JPA_HIBERNATE_DDL_AUTO: update
+      SPRING_JPA_HIBERNATE_DDL_AUTO: validate
       SPRING_BATCH_JOB_ENABLED: "false"
       SPRING_PROFILES_ACTIVE: ${SPRING_PROFILES_ACTIVE:-prod}
       SERVER_FORWARD_HEADERS_STRATEGY: framework
       JAVA_TOOL_OPTIONS: -XX:MaxRAMPercentage=70.0
-      AGENTHUB_JWT_SECRET: ${AGENTHUB_JWT_SECRET}
-      AGENTHUB_FRONTEND_BASE_URL: ${AGENTHUB_FRONTEND_BASE_URL:-https://agenthub.wolyong.cloud}
+      AGENTHUB_JWT_SECRET: ${AGENTHUB_JWT_SECRET:?Set a random server-side JWT secret}
+      AGENTHUB_FRONTEND_BASE_URL: ${AGENTHUB_FRONTEND_BASE_URL:?Set the public AgentHub URL before enabling deployment}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
@@ -112,8 +129,6 @@ services:
       agenthub-postgres:
         condition: service_healthy
       agenthub-redis:
-        condition: service_started
-      agenttrace:
         condition: service_healthy
     expose:
       - "8080"
@@ -124,7 +139,7 @@ services:
     volumes:
       - agenthub_images:/app/img
     healthcheck:
-      test: ["CMD", "curl", "-sS", "-o", "/dev/null", "http://127.0.0.1:8080/api/health"]
+      test: ["CMD", "curl", "--fail", "--silent", "--show-error", "--output", "/dev/null", "http://127.0.0.1:8080/api/health"]
       interval: 15s
       timeout: 5s
       retries: 10
@@ -143,6 +158,13 @@ services:
       - agenthub_internal
       - web_network
     restart: unless-stopped
+
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "--quiet", "http://127.0.0.1/"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
 
 volumes:
   agenthub_postgres_data:
