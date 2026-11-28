@@ -876,6 +876,9 @@ class Kit:
     def ensure_ports(self, ports=(8080, 8000, 5173)):
         for port in ports:
             with socket.socket() as connection:
+                # Match HTTP servers' address reuse: closed connections in TIME_WAIT
+                # must not block restart, while an active listener still rejects bind.
+                connection.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 try:
                     connection.bind(("127.0.0.1", port))
                 except OSError:
