@@ -11,10 +11,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import javax.sql.DataSource;
 import org.flywaydb.core.Flyway;
+import org.flywaydb.core.api.MigrationVersion;
 import org.springframework.core.io.ByteArrayResource;
-import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.Resource;
+import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.init.ScriptUtils;
 
@@ -50,7 +53,8 @@ public final class SchemaAdopter {
       throw new IllegalArgumentException("Only supported argument: --reconcile-legacy");
     }
     adopt(datasource, reconcileLegacy);
-    System.out.println("Shared schema validated and adopted at version 1.");
+    System.out.println(
+        "Shared schema validated; existing migration history preserved or baseline 1 recorded.");
   }
 
   private static String requiredEnvironment(String name) {
@@ -66,29 +70,58 @@ public final class SchemaAdopter {
   }
 
   public static void adopt(DataSource datasource, boolean reconcileLegacy) throws Exception {
-    validateExistingSchema(datasource, reconcileLegacy);
     var flyway =
         Flyway.configure()
             .dataSource(datasource)
             .defaultSchema("public")
             .schemas("public")
             .baselineOnMigrate(false)
+            // Adoption validates applied history; newer pending migrations run during startup.
+            .ignoreMigrationPatterns("*:pending")
             .baselineVersion("1")
             .baselineDescription("Validated existing shared schema")
             .load();
-    if (flyway.info().current() == null) {
+    var current = flyway.info().current();
+    validateExistingSchema(
+        datasource,
+        reconcileLegacy,
+        current == null ? MigrationVersion.fromVersion("1") : current.getVersion());
+    if (current == null) {
       flyway.baseline();
     } else {
       flyway.validate();
     }
   }
 
-  private static void validateExistingSchema(DataSource datasource, boolean reconcileLegacy)
+  private static String expectedMigrations(MigrationVersion throughVersion) throws Exception {
+    var filename = Pattern.compile("V([0-9]+(?:[._][0-9]+)*)__.+\\.sql");
+    Map<MigrationVersion, Resource> migrations = new TreeMap<>();
+    for (Resource resource :
+        new PathMatchingResourcePatternResolver()
+            .getResources("classpath*:db/migration/V*__*.sql")) {
+      var match = filename.matcher(resource.getFilename());
+      if (!match.matches())
+        throw new IllegalStateException("Unsupported versioned migration filename");
+      var version = MigrationVersion.fromVersion(match.group(1));
+      if (version.compareTo(throughVersion) <= 0 && migrations.put(version, resource) != null) {
+        throw new IllegalStateException("Duplicate versioned migration: " + version);
+      }
+    }
+    if (!migrations.containsKey(MigrationVersion.fromVersion("1"))) {
+      throw new IllegalStateException("Required V1 baseline migration is missing");
+    }
+    StringBuilder sql = new StringBuilder();
+    for (Resource resource : migrations.values()) {
+      sql.append(resource.getContentAsString(StandardCharsets.UTF_8)).append('\n');
+    }
+    return sql.toString();
+  }
+
+  private static void validateExistingSchema(
+      DataSource datasource, boolean reconcileLegacy, MigrationVersion throughVersion)
       throws Exception {
     String shadow = "agenthub_expected_" + UUID.randomUUID().toString().replace("-", "");
-    String baseline =
-        new ClassPathResource("db/migration/V1__baseline_shared_schema.sql")
-            .getContentAsString(StandardCharsets.UTF_8);
+    String baseline = expectedMigrations(throughVersion);
     // The extension lives in public; all owned tables are built in a transaction-local shadow.
     String expectedDdl =
         baseline
@@ -220,7 +253,7 @@ public final class SchemaAdopter {
         JOIN pg_constraint k ON k.conrelid=c.oid
         WHERE n.nspname=? AND c.relkind='r'
         UNION ALL
-        SELECT c.relname, 'index:' || pg_get_indexdef(i.indexrelid)
+        SELECT c.relname, 'index:' || i.indisvalid || ':' || i.indisready || ':' || pg_get_indexdef(i.indexrelid)
         FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
         JOIN pg_index i ON i.indrelid=c.oid
         WHERE n.nspname=? AND c.relkind='r'

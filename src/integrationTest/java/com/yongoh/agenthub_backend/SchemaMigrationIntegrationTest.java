@@ -43,7 +43,7 @@ class SchemaMigrationIntegrationTest {
 
   @Test
   void migratesFreshSharedSchemaAndRetainsRowsOnRestart() {
-    assertThat(flyway.migrate().migrationsExecuted).isEqualTo(1);
+    assertThat(flyway.migrate().migrationsExecuted).isEqualTo(2);
     assertThat(
             jdbc.queryForObject(
                 "select count(*) from information_schema.tables where table_schema='public' and table_type='BASE TABLE'",
@@ -80,7 +80,8 @@ class SchemaMigrationIntegrationTest {
             jdbc.queryForObject(
                 "select count(*) from flyway_schema_history where type='BASELINE'", Integer.class))
         .isEqualTo(1);
-    assertThat(flyway.migrate().migrationsExecuted).isZero();
+    assertThat(flyway.migrate().migrationsExecuted).isEqualTo(1);
+    SchemaAdopter.adopt(datasource);
     assertThat(jdbc.queryForObject("select nickname from users", String.class))
         .isEqualTo("retained");
     assertThat(
@@ -194,7 +195,9 @@ class SchemaMigrationIntegrationTest {
             jdbc.queryForObject(
                 "select count(*) from flyway_schema_history where type='BASELINE'", Integer.class))
         .isEqualTo(1);
-    assertThat(flyway.migrate().migrationsExecuted).isZero();
+    assertThat(flyway.migrate().migrationsExecuted).isEqualTo(1);
+    SchemaAdopter.adopt(datasource);
+    assertThat(repositoryRow()).isEqualTo(before);
   }
 
   @Test
@@ -244,6 +247,74 @@ class SchemaMigrationIntegrationTest {
         .hasMessageContaining("Schema mismatch");
     assertThat(columnMetadata()).isEqualTo(columns);
     assertThat(repositoryRow()).isEqualTo(row);
+    assertThat(
+            jdbc.queryForObject("select to_regclass('public.flyway_schema_history')", String.class))
+        .isNull();
+  }
+
+  @Test
+  void upgradesAdoptedV1QueueRowsWithNullableRequestPayloadAndValidatesCurrentVersion()
+      throws Exception {
+    initializeExistingSchema();
+    jdbc.execute(
+        "insert into analysis_jobs(job_id,repository_id,snapshot_id,analysis_version,status) values ('00000000-0000-0000-0000-000000000003','00000000-0000-0000-0000-000000000002','00000000-0000-0000-0000-000000000004','v1','PENDING')");
+    String before =
+        jdbc.queryForObject("select to_jsonb(j)::text from analysis_jobs j", String.class);
+    SchemaAdopter.adopt(datasource);
+    assertThat(flyway.migrate().migrationsExecuted).isEqualTo(1);
+    assertThat(
+            jdbc.queryForObject(
+                "select (to_jsonb(j)-'request_payload')::text from analysis_jobs j", String.class))
+        .isEqualTo(before);
+    assertThat(jdbc.queryForObject("select request_payload from analysis_jobs", String.class))
+        .isNull();
+    jdbc.execute(
+        "update analysis_jobs set request_payload='{\"url\":\"https://github.com/example/repo\",\"commit_sha\":\"abc123\"}'::jsonb");
+    SchemaAdopter.adopt(datasource);
+    SchemaAdopter.adopt(datasource);
+    assertThat(flyway.migrate().migrationsExecuted).isZero();
+    assertThat(
+            jdbc.queryForObject(
+                "select request_payload->>'commit_sha' from analysis_jobs", String.class))
+        .isEqualTo("abc123");
+    assertThatThrownBy(() -> jdbc.execute("update analysis_jobs set request_payload='[]'::jsonb"))
+        .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "alter table analysis_jobs drop column request_payload",
+        "alter table analysis_jobs drop constraint chk_analysis_jobs_request_payload_object"
+      })
+  void rejectsDriftFromRecordedV2Schema(String drift) {
+    flyway.migrate();
+    jdbc.execute(drift);
+    assertThatThrownBy(() -> SchemaAdopter.adopt(datasource))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("analysis_jobs");
+    assertThat(jdbc.queryForObject("select max(version) from flyway_schema_history", String.class))
+        .isEqualTo("2");
+  }
+
+  @Test
+  void rejectsFailedConcurrentUniqueIndexWithoutAdoptingOrChangingRows() throws Exception {
+    initializeExistingSchema();
+    jdbc.execute(
+        "insert into users(user_id,email,password,nickname,role,status,created_at,updated_at) values ('00000000-0000-0000-0000-000000000005','second@example.test','encoded','retained','USER','ACTIVE',now(),now())");
+    assertThatThrownBy(() ->
+            jdbc.execute(
+                "create unique index concurrently invalid_nickname_unique on users(nickname)"))
+        .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+    assertThat(
+            jdbc.queryForObject(
+                "select indisvalid from pg_index where indexrelid='invalid_nickname_unique'::regclass",
+                Boolean.class))
+        .isFalse();
+    assertThatThrownBy(() -> SchemaAdopter.adopt(datasource))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("users");
+    assertThat(jdbc.queryForObject("select count(*) from users", Integer.class)).isEqualTo(2);
     assertThat(
             jdbc.queryForObject("select to_regclass('public.flyway_schema_history')", String.class))
         .isNull();
